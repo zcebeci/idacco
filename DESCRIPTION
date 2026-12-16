@@ -1,0 +1,48 @@
+Package: idacco
+Type: Package
+Title: Identifiability-Aware Clade-Conditional Orthogonal Association
+Version: 1.0.0
+Authors@R: c(
+    person("Zeynel", "Cebeci", email = "cebeciz@gmail.com", role = c("aut", "cre")),
+    person("Figen", "Ceritoglu", role = "aut"),
+    person("Melis", "Celik Guney", role = "aut")
+  )
+Description: Provides an identifiability-aware framework for genotype-environment
+    association analysis in structured diploid populations, including wild species,
+    natural plant and animal populations in molecular ecology and evolutionary
+    biology, and domesticated livestock. Supports 'PLINK' binary or numeric dosage
+    matrix input, linkage-disequilibrium-pruned neutral marker panels,
+    leave-one-chromosome-out demographic principal components, kinship covariates,
+    and geodesic or Euclidean distance-based Moran's eigenvector maps. Within each
+    genetic lineage or clade, genotype and environmental variables are adjusted for
+    demographic, spatial, and technical covariates using scale-aware singular value
+    decomposition Frisch-Waugh-Lovell projection or cross-fitted, group-aware kernel
+    ridge double machine learning. Clade-specific association estimates are combined
+    using fixed- and random-effects meta-analysis, heterogeneity statistics, and a
+    multivariate DerSimonian-Laird estimator. Includes environmental identifiability
+    and conditioning diagnostics, design feasibility analysis (minimum detectable
+    effect, standard error inflation, and smallest establishable equivalence margin),
+    pairwise intersection-union tests (two one-sided tests and confidence-ellipsoid
+    inclusion) and simultaneous max-norm bootstrap equivalence tests, shared-cluster
+    correlated generalized least-squares synthesis, Freedman-Lane residual
+    permutation, orthogonal-score multiplier bootstrap, few-cluster wild cluster
+    bootstrap-t inference with genomic control and within-clade environmental
+    orthogonalization, and an optional candidate prioritization module incorporating
+    artificial-selection or quantitative trait locus evidence.
+License: GPL (>= 3)
+Encoding: UTF-8
+Depends:
+    R (>= 4.0.0)
+NeedsCompilation: yes
+Imports:
+    graphics,
+    stats,
+    utils
+Suggests:
+    knitr,
+    LEA,
+    rmarkdown,
+    RSpectra,
+    testthat (>= 3.0.0),
+    vegan
+VignetteBuilder: knitr

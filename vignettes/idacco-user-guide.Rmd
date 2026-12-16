@@ -1,0 +1,413 @@
+---
+title: "idacco: Identifiability-Aware Clade-Conditional Orthogonal Association"
+subtitle: "Feasibility, Equivalence, and Few-Cluster WCB-t"
+author: "Zeynel Cebeci, Figen Ceritoglu & Melis Celik Guney"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: false
+    toc_depth: 2
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    theme: readable
+    highlight: tango
+    number_sections: true
+    mathjax: null
+vignette: >
+  %\VignetteIndexEntry{idacco: Identifiability-Aware Clade-Conditional Orthogonal Association}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment  = "   ",
+  fig.width = 7.5,
+  fig.height = 4.2,
+  warning  = FALSE,
+  message  = FALSE
+)
+library(idacco)
+```
+
+```{r logo, echo=FALSE, out.width="140px", fig.align="right"}
+logo_cands <- c(
+  system.file("figures", "idacco.png", package = "idacco"),
+  system.file("figures", "idacco.jpg", package = "idacco"),
+  file.path("..", "inst", "figures", "idacco.png"),
+  file.path("..", "inst", "figures", "idacco.jpg")
+)
+logo_path <- logo_cands[nzchar(logo_cands) & file.exists(logo_cands)][1L]
+if (!is.na(logo_path) && file.exists(logo_path)) knitr::include_graphics(logo_path)
+```
+
+## Overview
+
+In structured diploid populations (wild species with distinct phylogroups, natural plant
+and animal populations distributed across heterogeneous landscapes, and domesticated
+livestock breeds), genotype-environment association (GEA) analyses face two related
+inferential challenges. First, controlling for demographic, kinship-related, and spatial
+covariates within each lineage is essential to reduce confounding, but when those
+covariates align closely with the environmental gradient, too little residual
+environmental variation may remain for reliable slope estimation. Second, a pooled
+association across all individuals may reflect between-clade differences or a single
+lineage rather than a shared response across lineages, and failing to detect
+heterogeneity does not prove that clade-specific effects are equivalent.
+
+`idacco` addresses these issues through a clade-conditional workflow combining data
+preparation and association analysis (`idacco_prep()` and `idacco_scan()`), design
+feasibility diagnostics (`idacco_feasibility()`), nested nuisance sensitivity analysis
+(`idacco_sensitivity()`), and a streaming *O*(*p*)-memory wild cluster bootstrap-*t*
+procedure (`idacco_wcb_scan()`) for designs with few sampling clusters per clade.
+
+## Choosing the right inference engine
+
+Before running a scan, determine whether the environmental variables vary at the
+individual level or are shared at the cluster level (site, herd, breed, or population),
+and count the number of independent clusters available in each clade:
+
+| Study structure | Recommended function | Typical options |
+|:---|:---|:---|
+| Individual-level environment, or many independent clusters (&ge; 20 per clade) | `idacco_scan()` | `ortho_method = "fwl"` or `"dml_krr"`, `cov_method = "hc1_cr1"` or `"hc3_cr3"`, `equiv_method = "pairwise_iut"` |
+| Cluster-level environment with 6 to 25 clusters per clade | `idacco_wcb_scan()` | `pool_method = "design"`, `cov_method = "cr3"`, `exact_reproj = TRUE`, `calibrate = "trimmed_gc"` |
+| Fewer than 6 clusters per clade | Avoid WCB claims | Re-evaluate clade grouping if genetically justified, or report underpowered/unidentifiable limits |
+
+Key specification guidelines:
+
+* Analyze one environmental variable at a time (*q* = 1) when cluster counts are small.
+  Joint two-variable tests (*q* = 2) are more vulnerable to within-clade collinearity and
+  reduced power. When two predictors are included in `idacco_wcb_scan()`, inspect the
+  1-df marginal *p*-values (`p_fe1_wcb_gc`, `p_fe2_wcb_gc`) or orthogonalize them with
+  `idacco_wcb_ortho_env()`.
+* Keep nuisance covariates parsimonious. Adding extra kinship PCs or spatial dbMEM axes to
+  cluster-level environments can absorb most within-clade environmental variance
+  (`overlap_within`). Check `overlap_within` and feasibility MDEs before interpreting hits.
+* Specify clades, nuisance axes, equivalence margins (&delta;), and calibration settings
+  from the study design rather than tuning them on candidate loci.
+
+## Step 1: Example data structure and preparation
+
+The bundled `livestock_example` dataset in `inst/extdata/` is a compact simulated PLINK
+binary panel (`.bed`/`.bim`/`.fam`) paired with `EnvironmentData.dat`:
+
+* **Individuals and clades:** 240 diploid individuals organized into 4 genetic clades
+  (`Northern_Dairy`, `Highland_Dual`, `Steppe_Hardy`, and `Southern_HeatTol`; 60
+  individuals per clade).
+* **Genotypes:** 600 biallelic SNPs distributed evenly across 6 chromosomes (100 SNPs per
+  chromosome, 25 kb spacing).
+* **Environmental covariates and coordinates:** Three individual-level continuous
+  environmental variables (`THI`, `Altitude`, `PrecipSeasonality`) together with
+  geographic coordinates (`LON`, `LAT`).
+
+`idacco_prep()` imports the PLINK fileset, aligns individuals with `EnvironmentData.dat`
+by `IID`, filters on MAF and missingness, builds an LD-pruned neutral panel, and computes
+leave-one-chromosome-out (LOCO) demographic PCs, neutral GRM kinship eigenvectors, and
+geodesic dbMEM axes.
+
+To make the six-class triage and Manhattan plot immediately informative in this guide, we
+inject a small, transparent set of synthetic signals on top of the standardized `THI`
+gradient after preparation: 12 **clade-consistent** loci on chromosome 1 (shared slope
+across all clades), 8 **heterogeneous** loci on chromosome 3 (opposite slopes across
+clades), and 8 **single-clade** loci on chromosome 5 (effect restricted to one clade).
+
+```{r prep}
+ext <- system.file("extdata", package = "idacco")
+prep <- idacco_prep(
+  bfile      = file.path(ext, "livestock_example"),
+  env_file   = file.path(ext, "EnvironmentData.dat"),
+  coord_cols = c("LON", "LAT"),
+  clades     = NULL,
+  k_clades   = 4L,
+  use_loco   = TRUE,
+  ld_prune   = TRUE,
+  n_pcs      = 4L,
+  n_kin_pcs  = 6L,
+  n_threads  = 2L
+)
+
+# Use the 4 breed labels as clades and inject known demonstration signals on THI
+prep$clades <- as.factor(prep$fam$FID)
+e_thi <- prep$E[, "THI"]
+cl_chr <- as.character(prep$clades)
+c1_idx <- which(prep$bim$CHR == 1L)[15:26]   # 12 clade-consistent signals
+c3_idx <- which(prep$bim$CHR == 3L)[25:32]   #  8 heterogeneous signals
+c5_idx <- which(prep$bim$CHR == 5L)[40:47]   #  8 single-clade signals
+
+prep$G[, c1_idx] <- prep$G[, c1_idx] + outer(0.55 * e_thi, rep(1, length(c1_idx)))
+het_mult <- ifelse(cl_chr %in% c("Northern_Dairy", "Highland_Dual"), 0.85, -0.55)
+prep$G[, c3_idx] <- prep$G[, c3_idx] + outer(het_mult * e_thi, rep(1, length(c3_idx)))
+sc_mult <- ifelse(cl_chr == "Southern_HeatTol", 1.05, 0.0)
+prep$G[, c5_idx] <- prep$G[, c5_idx] + outer(sc_mult * e_thi, rep(1, length(c5_idx)))
+
+cat("Individuals:", nrow(prep$G),
+    "| SNPs:", ncol(prep$G),
+    "| Environments:", paste(colnames(prep$E), collapse = ", "), "\n")
+print(table(prep$clades))
+```
+
+## Step 2: Identifiability gate and design feasibility
+
+Passing the identifiability gate shows that within-clade slopes are numerically estimable
+after nuisance adjustment, but it does not guarantee adequate power or narrow enough
+confidence intervals to confirm equivalence. `idacco_feasibility()` estimates empirical-null
+slope standard errors from sampled markers and reports standard-error inflation, per-clade
+and pooled minimum detectable effects (MDE at 80% power), and the smallest establishable
+pairwise equivalence margin (&delta;<sub>min</sub>).
+
+```{r feasibility}
+feas <- idacco_feasibility(
+  prep,
+  n_snp       = 200L,
+  delta_equiv = 0.45,
+  n_threads   = 2L
+)
+
+clade_tab <- feas$clade[, c("Clade", "N", "Status", "Env", "Overlap",
+                            "SE_Inflation", "SE_Null", "MDE")]
+colnames(clade_tab) <- c("Clade", "N", "Status", "Env", "Ov", "SE_Inf", "SE_Null", "MDE")
+knitr::kable(clade_tab, digits = 3, row.names = FALSE)
+
+pooled_tab <- feas$pooled
+colnames(pooled_tab) <- c("Env", "Clades", "SE_Pool", "MDE_Pool")
+knitr::kable(pooled_tab, digits = 3, row.names = FALSE)
+```
+
+*Column key:* **Ov** = retained within-clade environmental variance ratio after nuisance
+projection (`Overlap`); **SE_Inf** = standard-error inflation factor (1 / &radic;Ov);
+**SE_Null** = empirical-null slope standard error (MAD across sampled SNPs); **MDE** =
+per-clade minimum detectable effect at 80% power (&alpha; = 0.05); **SE_Pool** and
+**MDE_Pool** = inverse-variance pooled standard error and MDE across estimable clades.
+
+**How to interpret these tables:** Values of `Ov` well above `0.15` (and `SE_Inf` close to
+`1.0–1.5`) indicate that nuisance covariates have not absorbed the environmental gradient.
+Compare `MDE` and `MDE_Pool` against biologically plausible effect sizes (in SD units):
+pooled cross-clade tests can detect smaller effects (`MDE_Pool`) than single-clade tests
+(`MDE`). Finally, `feas$summary$n_pairs_feasible` (out of `feas$summary$n_pairs`) and
+`feas$summary$median_delta_min` indicate whether the chosen equivalence margin
+(`delta_equiv = 0.45`) is realistic for this sample size.
+
+## Step 3: Clade-conditional scan and six-class triage
+
+`idacco_scan()` removes nuisance covariates within each clade via linear SVD
+Frisch-Waugh-Lovell projection (`ortho_method = "fwl"`) or group-aware cross-fitted kernel
+ridge double machine learning (`ortho_method = "dml_krr"`), combines clade estimates via
+correlated GLS, tests cross-clade equivalence against `delta_equiv`, and assigns each locus
+to one of six classes:
+
+* `clade_consistent_GEA`: associated across clades, non-heterogeneous, and pairwise
+  differences confirmed within &delta;.
+* `association_equivalence_unresolved`: associated across clades and non-heterogeneous,
+  but precision is insufficient to confirm equivalence within &delta;.
+* `heterogeneous_GEA`: associated, with significant heterogeneity across clades.
+* `single_clade_signal_candidate`: screening label when single-clade evidence passes FDR
+  despite non-significant pooled association.
+* `insufficient_evidence`: estimable design (&ge; 2 estimable clades), without statistical
+  support at the chosen FDR threshold.
+* `not_estimable`: fewer than two estimable clades after nuisance adjustment.
+
+```{r scan_fwl}
+res_fwl <- idacco_scan(
+  prep,
+  E            = prep$E[, "THI", drop = FALSE],
+  ortho_method = "fwl",
+  resampling   = "auto",
+  n_resamp     = 49L,
+  delta_equiv  = 0.45,
+  equiv_method = "pairwise_iut",
+  n_boot_equiv = 200L,
+  n_threads    = 2L
+)
+
+id_tab <- res_fwl$identifiability[, c("Clade", "N", "DOF", "Status", "Cond_Num", "Overlap_THI")]
+colnames(id_tab) <- c("Clade", "N", "DOF", "Status", "Cond", "Ov_THI")
+knitr::kable(id_tab, digits = 3, row.names = FALSE)
+
+cls_tab <- as.data.frame(table(Class = res_fwl$results$classification))
+knitr::kable(cls_tab, row.names = FALSE)
+```
+
+**How to interpret these tables:** In the identifiability table, confirm that at least two
+clades have `Status = "estimable"`, low condition numbers (`Cond`), and adequate retained
+variance (`Ov_THI`). In the classification table, `clade_consistent_GEA` highlights loci
+with replicated effects within &delta;, `heterogeneous_GEA` flags loci whose slopes
+diverge across lineages, and `single_clade_signal_candidate` isolates lineage-specific
+signals (here corresponding to the spiked loci on chromosomes 1, 3, and 5).
+
+When nonlinear demographic or spatial confounding is plausible, switch to cross-fitted
+KRR-DML (`ortho_method = "dml_krr"`, default ridge penalty `dml_lambda = 2.5`):
+
+```{r scan_dml}
+res_dml <- idacco_scan(
+  prep,
+  E            = prep$E[, "THI", drop = FALSE],
+  ortho_method = "dml_krr",
+  n_folds      = 5L,
+  dml_lambda   = 2.5,
+  delta_equiv  = 0.45,
+  equiv_method = "pairwise_iut",
+  n_boot_equiv = 200L,
+  n_threads    = 2L
+)
+knitr::kable(as.data.frame(table(Class = res_dml$results$classification)), row.names = FALSE)
+```
+
+## Step 4: Nuisance sensitivity and diagnostic plots
+
+`idacco_sensitivity()` fits a sequence of nested nuisance-covariate models to test whether
+estimated effects remain stable as spatial and kinship covariates are added.
+
+```{r sensitivity}
+prep_thi <- prep
+prep_thi$E <- prep$E[, "THI", drop = FALSE]
+sens <- idacco_sensitivity(
+  prep_thi,
+  models    = c("pca_fwl", "pca_dbmem_fwl", "pca_dbmem_kin_fwl"),
+  n_threads = 2L
+)
+sens_sum <- data.frame(
+  Metric = c("R_sensitivity", "Rel_Instability"),
+  Median = c(stats::median(sens$sensitivity$R_sensitivity, na.rm = TRUE),
+             stats::median(sens$sensitivity$Rel_Instability, na.rm = TRUE)),
+  Q90    = c(stats::quantile(sens$sensitivity$R_sensitivity, 0.90, na.rm = TRUE),
+             stats::quantile(sens$sensitivity$Rel_Instability, 0.90, na.rm = TRUE)),
+  Robust_Pct = c(NA_real_, 100 * mean(sens$sensitivity$Robust_Flag, na.rm = TRUE))
+)
+knitr::kable(sens_sum, digits = 3, row.names = FALSE)
+```
+
+**How to interpret sensitivity:** Small `R_sensitivity` and `Rel_Instability` values
+(with `Robust_Flag = TRUE` when relative instability is below `0.35` and effect signs agree
+across models) indicate that candidate loci are not artifacts of a particular covariate
+specification.
+
+```{r plots, fig.width=8.2, fig.height=4.4}
+plot_identifiability_diag(res_fwl)
+plot_idacco_manhattan(res_fwl, p_col = "p_re", main = "idacco Scan: Six-Class Summary")
+```
+
+**How to interpret the plots:** The identifiability barplot compares retained
+environmental variance across clades against the `0.05` non-estimable floor (red dashed
+line). In the Manhattan plot, each point is colored by its six-class triage outcome
+(legend placed outside on the right): green peaks on chromosome 1 correspond to
+clade-consistent signals, orange peaks on chromosome 3 to heterogeneous signals, and
+purple points on chromosome 5 to single-clade candidates, while gray points represent
+background loci (`insufficient_evidence`).
+
+## Step 5: Few clusters per clade with streaming WCB-t
+
+When environmental variables are measured at the cluster level and clades contain roughly
+6 to 25 independent clusters, asymptotic cluster-robust Wald tests can over-reject null
+loci. `idacco_wcb_scan()` runs a streaming wild cluster bootstrap-*t* procedure in *O*(*p*)
+memory using Webb six-point weights below 12 clusters and Rademacher weights otherwise,
+with exact nuisance re-projection and score-space CR3 covariance.
+
+In empirical studies, `prep$cluster_id` should record actual sampling sites, herds, or
+populations nested within clades. Below, 12 clusters per clade are assigned to
+`livestock_example` solely to illustrate the call and output structure.
+
+```{r wcb_setup}
+prep_wcb <- prep
+cl_vec <- as.character(prep_wcb$clades)
+cid_vec <- character(length(cl_vec))
+for (cn in unique(cl_vec)) {
+  ix <- which(cl_vec == cn)
+  cid_vec[ix] <- paste0(cn, "_C", rep(seq_len(12L), length.out = length(ix)))
+}
+prep_wcb$cluster_id <- factor(cid_vec)
+```
+
+```{r wcb_run}
+# Use B >= 199 or B >= 999 in production runs for finer tail resolution
+wcb <- idacco_wcb_scan(
+  prep_wcb,
+  env            = "THI",
+  n_nuisance_pcs = 3L,
+  n_kin_pcs      = 2L,
+  n_dbmem        = 0L,
+  B              = 49L,
+  method         = "pooled",
+  pool_method    = "design",
+  cov_method     = "cr3",
+  exact_reproj   = TRUE,
+  calibrate      = "trimmed_gc",
+  seed           = 2026L,
+  n_threads      = 2L,
+  verbose        = FALSE
+)
+
+wcb_info <- attr(wcb, "wcb")
+knitr::kable(
+  data.frame(
+    Clade   = wcb_info$clades,
+    Clust   = wcb_info$clusters_per_clade,
+    Ov_Wth  = round(wcb_info$overlap_within, 3),
+    stringsAsFactors = FALSE
+  ),
+  row.names = FALSE
+)
+cat("fe_lambda =", round(wcb_info$fe_lambda, 3),
+    "| het_lambda =", round(wcb_info$het_lambda, 3), "\n")
+```
+
+Adjust the fixed-effect *p*-values (`p_fe_wcb_gc`) with Benjamini-Hochberg (`q_fe_gc`) and
+combine them with heterogeneity *p*-values (`p_het_wcb_gc`) for screening:
+
+```{r wcb_post}
+wcb$q_fe_gc <- stats::p.adjust(wcb$p_fe_wcb_gc, method = "BH")
+wcb$wcb_screen <- ifelse(
+  wcb$q_fe_gc >= 0.05, "background",
+  ifelse(wcb$p_het_wcb_gc >= 0.05, "clade_consistent_candidate", "heterogeneous_candidate")
+)
+knitr::kable(as.data.frame(table(Screen = wcb$wcb_screen)), row.names = FALSE)
+
+top_wcb <- utils::head(
+  wcb[order(wcb$p_fe_wcb_gc),
+      c("snp", "CHR", "T2_fe", "p_fe_wcb_gc", "q_fe_gc", "p_het_wcb_gc")],
+  6L
+)
+colnames(top_wcb) <- c("SNP", "CHR", "T2_FE", "p_FE_GC", "q_FE_GC", "p_Het_GC")
+knitr::kable(top_wcb, digits = 4, row.names = FALSE)
+```
+
+**How to interpret the WCB tables:** First check `Ov_Wth` (`>= 0.15` desired) and the
+calibration factors `fe_lambda` and `het_lambda` (values near `1.0` indicate minimal
+residual inflation). In the top-hits table, loci with small `q_FE_GC` (`< 0.05`) and
+non-significant `p_Het_GC` (`>= 0.05`) are flagged as `clade_consistent_candidate`,
+whereas loci with both `q_FE_GC < 0.05` and `p_Het_GC < 0.05` indicate
+`heterogeneous_candidate` effects across clades.
+
+When environmental predictors are correlated, prefer separate *q* = 1 runs, inspect 1-df
+marginal statistics (`p_fe1_wcb_gc`, `p_fe2_wcb_gc`), or orthogonalize predictors within
+clades using `idacco_wcb_ortho_env()`:
+
+```{r wcb_ortho}
+ortho_e2 <- idacco_wcb_ortho_env(
+  E      = prep_wcb$E[, c("THI", "PrecipSeasonality"), drop = FALSE],
+  clade  = prep_wcb$clades,
+  method = "residualize"
+)
+str(ortho_e2)
+```
+
+## Key diagnostics to check
+
+* `overlap_within` (`attr(wcb, "wcb")$overlap_within`): proportion of within-clade
+  environmental variance retained after nuisance projection. Values below `0.15` trigger a
+  warning, and values below `1e-8` halt the scan.
+* `fe_lambda` and `het_lambda`: genomic-control scale factors for fixed-effect and
+  heterogeneity statistics. Values close to `1` indicate little residual inflation.
+* `vif_within` and `r_within`: within-clade collinearity diagnostics when *q* = 2.
+* `clusters_per_clade`: independent cluster count per clade, to be checked against the
+  design guidance table above.
+
+## References
+
+* Berger, R. L. (1982). Multiparameter hypothesis testing and acceptance sampling. *Technometrics*, 24(4), 295-300.
+* Cameron, A. C., Gelbach, J. B., & Miller, D. L. (2008). Bootstrap-based improvements for inference with clustered errors. *Review of Economics and Statistics*, 90(3), 414-427.
+* Chernozhukov, V., et al. (2018). Double/debiased machine learning for treatment and structural parameters. *Econometrics Journal*, 21(1), C1-C68.
+* Frisch, R., & Waugh, F. V. (1933). Partial time regressions as compared with individual trends. *Econometrica*, 1(4), 387-401.
+* Roodman, D., Nielsen, M. Ø., MacKinnon, J. G., & Webb, M. D. (2019). Fast and wild: bootstrap inference in Stata using boottest. *Stata Journal*, 19(1), 4-60.
+* Schuirmann, D. J. (1987). A comparison of the two one-sided tests procedure and the power approach for assessing the equivalence of average bioavailability. *Journal of Pharmacokinetics and Biopharmaceutics*, 15(6), 657-680.
+* Webb, M. D. (2014). Reworking wild bootstrap based inference for clustered errors. Queen's Economics Department Working Paper 1315.

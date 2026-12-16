@@ -1,0 +1,16 @@
+bibentry(
+  bibtype = "Manual",
+  title   = "idacco: Identifiability-Aware Clade-Conditional Orthogonal Association",
+  author  = c(
+    person(given = "Zeynel", family = "Cebeci"),
+    person(given = "Figen", family = "Ceritoglu"),
+    person(given = c("Melis", "Celik"), family = "Guney")
+  ),
+  year    = "2026",
+  note    = "R package version 1.0.0",
+  textVersion = paste(
+    "Cebeci, Z., Ceritoglu, F., & Celik Guney, M. (2026).",
+    "idacco: Identifiability-Aware Clade-Conditional Orthogonal Association.",
+    "R package version 1.0.0."
+  )
+)
