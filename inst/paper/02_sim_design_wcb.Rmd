@@ -1,0 +1,472 @@
+---
+title: "02. Design Feasibility, Two-Stage Screening, and Few-Cluster WCB-t Validation — idacco v1.0.0"
+author: "Zeynel Cebeci"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+params:
+  mode: "manuscript"   # "quick" or "manuscript"
+  n_threads: 8
+  seed: 2026
+  out_dir: "outputs/02_sim_design_wcb"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 4.5, dpi = 150
+)
+library(idacco)
+quick     <- identical(tolower(params$mode), "quick")
+N_THREADS <- as.integer(params$n_threads)
+BASE_SEED <- as.integer(params$seed)
+OUT_DIR   <- params$out_dir
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+show_tbl <- function(df, caption = NULL, digits = 3) {
+  knitr::kable(df, digits = digits, caption = caption, row.names = FALSE)
+}
+```
+
+This consolidated simulation notebook executes five design-calibration and methodological validation studies for **`idacco` v`r as.character(utils::packageVersion("idacco"))`**:
+
+1. **Experiment 6:** Identifiability, retained environmental variance (overlap), SE inflation, MDE, and power (Table 4, Figure 4).
+2. **Extended Design & Cluster-Count Calibration:** Clade size, clade count, heterogeneity, and asymptotic cluster-robust rejection across 5–40 clusters (Supplementary Table S8).
+3. **Two-Stage Screening Workflow:** Pooled `LFMM2` screening followed by `idacco_scan()` clade-consistency testing (Supplementary Table S9).
+4. **CR2 + Satterthwaite Prototype Comparison:** Why `CR2` with Satterthwaite degrees of freedom remained anti-conservative relative to wild cluster bootstrap-t (Supplementary Table S14b).
+5. **Experiment 7 (Upgraded `v1.0.0` Streaming C++17 WCB-t Validation):** Calibration and power of `idacco_wcb()` across $k_c \in \{6, 8, 12, 20\}$ clusters per clade and $q \in \{1, 2\}$ environments with nuisance projection, comparing CR1 asymptotic, legacy IVW/CR1 WCB, and `v1.0.0` design-precision + `CR3` + exact nuisance re-projection + `T2_max_t` + calibrated single-clade WCB, plus polygenic-aware calibration (`gc` vs. `trimmed_gc` vs. `ldsc_gc`) (Table 5).
+
+---
+
+# 1. Experiment 6: Identifiability, Overlap and Power
+
+```{r sec1_ident_power}
+N_REP_IP <- if (quick) 5L else 40L
+
+sim_ip_one <- function(s, rep_i, n_per = 150L, C = 4L, p = 200L, n_sig = 20L, beta = 0.30) {
+  set.seed(BASE_SEED + 1000L * rep_i + as.integer(round(100 * s)))
+  clades <- factor(rep(paste0("C", seq_len(C)), each = n_per))
+  n <- length(clades)
+  E <- numeric(n)
+  for (cl in levels(clades)) { i <- clades == cl; E[i] <- as.numeric(scale(stats::rnorm(sum(i)))) }
+  Em <- matrix(E, ncol = 1L); colnames(Em) <- "ENV1"
+  Nm <- matrix(as.numeric(scale(E + stats::rnorm(n, 0, s))), ncol = 1L)
+  sig <- sample.int(p, n_sig)
+  G <- matrix(stats::rnorm(n * p), n, p)
+  G[, sig] <- G[, sig] + beta * E
+  G <- scale(G); colnames(G) <- paste0("SNP", seq_len(p))
+  is_sig <- seq_len(p) %in% sig
+
+  fit <- suppressWarnings(idacco_scan(
+    G = G, E = Em, clades = clades, demo_pcs = Nm, ortho_method = "fwl",
+    equiv_method = "pairwise_iut", delta_equiv = 0.45, n_boot_equiv = 10L,
+    resampling = "none", include_weak_clades = TRUE, n_threads = N_THREADS, seed = BASE_SEED
+  ))
+  res <- fit$results
+  ok <- is.finite(res$p_re)
+  q_re <- rep(NA_real_, p); q_re[ok] <- stats::p.adjust(res$p_re[ok], method = "BH")
+  ft <- suppressWarnings(idacco_feasibility(
+    G = G, E = Em, clades = clades, demo_pcs = Nm, n_snp = 100L, delta_equiv = 0.45,
+    n_threads = N_THREADS, seed = BASE_SEED
+  ))
+  beta_std <- beta / sqrt(1 + beta^2)
+  mde_med  <- stats::median(ft$clade$MDE, na.rm = TRUE)
+  mde_pool <- ft$pooled$MDE_Pooled[1L]
+  id <- fit$identifiability
+  data.frame(
+    s = s, rep = rep_i,
+    overlap = mean(id$Overlap_ENV1, na.rm = TRUE),
+    se_inflation = mean(id$SE_Inflation_ENV1, na.rm = TRUE),
+    share_not_estimable = mean(id$Status == "not_estimable"),
+    share_weak = mean(id$Status == "weakly_identifiable"),
+    power = mean(!is.na(q_re[is_sig]) & q_re[is_sig] < 0.05),
+    null_fpr = mean(res$p_re[!is_sig & ok] < 0.05),
+    mde = mde_med, mde_pooled = mde_pool, beta_std = beta_std,
+    ratio_beta_mde = beta_std / mde_med, ratio_beta_mde_pooled = beta_std / mde_pool,
+    stringsAsFactors = FALSE
+  )
+}
+
+levels_s <- c(0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1, 1.5, 2, 3, 5)
+rows_ip <- list()
+for (s in levels_s) for (r in seq_len(N_REP_IP)) rows_ip[[length(rows_ip) + 1L]] <- sim_ip_one(s, r)
+rep_ip <- do.call(rbind, rows_ip)
+ip_summary <- do.call(rbind, lapply(split(rep_ip, rep_ip$s), function(d) data.frame(
+  s = d$s[1L], overlap = mean(d$overlap, na.rm = TRUE), se_inflation = mean(d$se_inflation, na.rm = TRUE),
+  share_not_estimable = mean(d$share_not_estimable), share_weak = mean(d$share_weak),
+  power = mean(d$power), null_fpr = mean(d$null_fpr, na.rm = TRUE),
+  mde = mean(d$mde, na.rm = TRUE), mde_pooled = mean(d$mde_pooled, na.rm = TRUE),
+  ratio_beta_mde = mean(d$ratio_beta_mde, na.rm = TRUE),
+  ratio_beta_mde_pooled = mean(d$ratio_beta_mde_pooled, na.rm = TRUE), n_rep = nrow(d)
+)))
+rownames(ip_summary) <- NULL
+
+write.csv(rep_ip,     file.path(OUT_DIR, "ident_power_replicates.csv"), row.names = FALSE)
+write.csv(ip_summary, file.path(OUT_DIR, "ident_power_summary.csv"),    row.names = FALSE)
+saveRDS(list(package_version = as.character(utils::packageVersion("idacco")),
+             mode = params$mode, n_rep = N_REP_IP, summary = ip_summary, replicates = rep_ip),
+        file.path(OUT_DIR, "idacco_ident_power_bundle.rds"))
+
+show_tbl(ip_summary, "Section 1: Overlap, gate status, power, null FPR, and feasibility (Experiment 6).")
+```
+
+---
+
+# 2. Extended Design Power & Cluster-Count Calibration (Table S8)
+
+```{r sec2_ident_power_ext}
+N_REP_EXT <- if (quick) 3L else 15L
+
+sim_A <- function(n_per, C, h, s, rep_i, p = 200L, n_sig = 20L, beta = 0.30) {
+  set.seed(BASE_SEED + 7919L * rep_i + 131L * n_per + 17L * C + as.integer(1000 * h) + as.integer(100 * s))
+  clades <- factor(rep(paste0("C", seq_len(C)), each = n_per)); n <- length(clades)
+  E <- numeric(n); for (cl in levels(clades)) { i <- clades == cl; E[i] <- as.numeric(scale(stats::rnorm(sum(i)))) }
+  Em <- matrix(E, ncol = 1L, dimnames = list(NULL, "ENV1"))
+  Nm <- matrix(as.numeric(scale(E + stats::rnorm(n, 0, s))), ncol = 1L)
+  sig <- sample.int(p, n_sig); is_sig <- seq_len(p) %in% sig
+  bc <- beta * (1 + h * stats::rnorm(C)); names(bc) <- levels(clades)
+  G <- matrix(stats::rnorm(n * p), n, p)
+  for (cl in levels(clades)) { i <- clades == cl; G[i, sig] <- G[i, sig] + bc[[cl]] * E[i] }
+  G <- scale(G); colnames(G) <- paste0("SNP", seq_len(p))
+  fit <- suppressWarnings(idacco_scan(G = G, E = Em, clades = clades, demo_pcs = Nm, ortho_method = "fwl",
+    equiv_method = "pairwise_iut", delta_equiv = 0.45, n_boot_equiv = 10L, resampling = "none",
+    include_weak_clades = TRUE, n_threads = N_THREADS, seed = BASE_SEED))
+  res <- fit$results; ok <- is.finite(res$p_re)
+  q_re <- rep(NA_real_, p); q_re[ok] <- stats::p.adjust(res$p_re[ok], method = "BH")
+  ft <- suppressWarnings(idacco_feasibility(G = G, E = Em, clades = clades, demo_pcs = Nm, n_snp = 100L,
+    n_threads = N_THREADS, seed = BASE_SEED))
+  id <- fit$identifiability
+  beta_std <- mean(abs(bc)) / sqrt(1 + mean(abs(bc))^2)
+  data.frame(n_per = n_per, C = C, h = h, s = s, rep = rep_i,
+    overlap = mean(id$Overlap_ENV1, na.rm = TRUE),
+    power = mean(!is.na(q_re[is_sig]) & q_re[is_sig] < 0.05),
+    null_fpr = mean(res$p_re[!is_sig & ok] < 0.05),
+    het_rate_spiked = mean(res$p_het[is_sig] < 0.05, na.rm = TRUE),
+    het_rate_null = mean(res$p_het[!is_sig] < 0.05, na.rm = TRUE),
+    ratio_pooled = beta_std / ft$pooled$MDE_Pooled[1L],
+    ratio_clade = beta_std / stats::median(ft$clade$MDE, na.rm = TRUE), stringsAsFactors = FALSE)
+}
+
+gridA <- expand.grid(n_per = c(75L, 150L, 300L), C = c(2L, 3L, 5L), h = c(0, 0.5), s = c(0.35, 1, 2))
+rowsA <- list()
+for (g in seq_len(nrow(gridA))) for (r in seq_len(N_REP_EXT)) {
+  rowsA[[length(rowsA) + 1L]] <- tryCatch(sim_A(gridA$n_per[g], gridA$C[g], gridA$h[g], gridA$s[g], r), error = function(e) NULL)
+}
+repA <- do.call(rbind, rowsA)
+sumA <- aggregate(cbind(overlap, power, null_fpr, het_rate_spiked, het_rate_null, ratio_pooled, ratio_clade) ~ n_per + C + h + s, repA, mean)
+
+sim_B <- function(k_cl, rep_i, C = 4L, n_per = 200L, p = 300L, cl_var = 0.5, e_cl = 0.6) {
+  set.seed(BASE_SEED + 104729L * rep_i + k_cl)
+  clades <- factor(rep(paste0("C", seq_len(C)), each = n_per)); n <- length(clades)
+  cl_id <- factor(unlist(lapply(levels(clades), function(cc) paste0(cc, "_", sample(rep_len(seq_len(k_cl), n_per))))))
+  a_e <- stats::rnorm(nlevels(cl_id)); names(a_e) <- levels(cl_id)
+  E <- sqrt(e_cl) * a_e[as.character(cl_id)] + sqrt(1 - e_cl) * stats::rnorm(n)
+  for (cl in levels(clades)) { i <- clades == cl; E[i] <- as.numeric(scale(E[i])) }
+  Em <- matrix(E, ncol = 1L, dimnames = list(NULL, "ENV1"))
+  a_g <- matrix(stats::rnorm(nlevels(cl_id) * p, 0, sqrt(cl_var)), nlevels(cl_id), p, dimnames = list(levels(cl_id), NULL))
+  G <- matrix(stats::rnorm(n * p), n, p) + a_g[as.character(cl_id), ]
+  G <- scale(G); colnames(G) <- paste0("SNP", seq_len(p))
+  arms_B <- list(chisq = c("chisq", FALSE), gc = c("gc", FALSE), f = c("f", FALSE),
+                 `chisq+small_t` = c("chisq", TRUE), `gc+small_t` = c("gc", TRUE))
+  out <- lapply(names(arms_B), function(m) {
+    fit <- suppressWarnings(idacco_scan(G = G, E = Em, clades = clades, cluster_id = cl_id, ortho_method = "fwl",
+      equiv_method = "pairwise_iut", n_boot_equiv = 10L, resampling = "none", het_method = arms_B[[m]][1L],
+      small_sample_t = as.logical(arms_B[[m]][2L]),
+      include_weak_clades = TRUE, n_threads = N_THREADS, seed = BASE_SEED))
+    r <- fit$results
+    data.frame(k_clusters = k_cl, rep = rep_i, het_method = m, p_het05 = mean(r$p_het < 0.05, na.rm = TRUE),
+               p_fe05 = mean(r$p_fe < 0.05, na.rm = TRUE), p_re05 = mean(r$p_re < 0.05, na.rm = TRUE), stringsAsFactors = FALSE)
+  })
+  do.call(rbind, out)
+}
+
+rowsB <- list()
+for (k in c(5L, 8L, 12L, 20L, 40L)) for (r in seq_len(N_REP_EXT)) {
+  rowsB[[length(rowsB) + 1L]] <- tryCatch(sim_B(k, r), error = function(e) NULL)
+}
+repB <- do.call(rbind, rowsB)
+sumB <- aggregate(cbind(p_het05, p_fe05, p_re05) ~ k_clusters + het_method, repB, mean)
+
+write.csv(repA, file.path(OUT_DIR, "ident_power_ext_A_replicates.csv"), row.names = FALSE)
+write.csv(sumA, file.path(OUT_DIR, "ident_power_ext_A_summary.csv"),    row.names = FALSE)
+write.csv(repB, file.path(OUT_DIR, "ident_power_ext_B_replicates.csv"), row.names = FALSE)
+write.csv(sumB, file.path(OUT_DIR, "ident_power_ext_B_summary.csv"),    row.names = FALSE)
+saveRDS(list(A = repA, sumA = sumA, B = repB, sumB = sumB), file.path(OUT_DIR, "ident_power_ext_bundle.rds"))
+
+show_tbl(head(sumA, 12L), "Section 2A (excerpt): Design power and calibration across clade size, count, and heterogeneity.")
+show_tbl(sumB, "Section 2B: Asymptotic null rejection rates by clusters per clade (all loci null).")
+```
+
+---
+
+# 3. Two-Stage Workflow: LFMM2 Screen + IDACCO Consistency (Table S9)
+
+```{r sec3_two_stage}
+N_REP_TS <- if (quick) 3L else 20L
+
+one_rep_ts <- function(rep_i, C = 3L, n_per = 200L, p = 1000L, n_cons = 40L, n_spec = 20L, beta = 0.35) {
+  set.seed(BASE_SEED + 977L * rep_i)
+  clades <- factor(rep(paste0("C", seq_len(C)), each = n_per)); n <- length(clades)
+  E <- as.numeric(0.8 * as.integer(clades) + stats::rnorm(n)); E <- as.numeric(scale(E))
+  Em <- matrix(E, ncol = 1L, dimnames = list(NULL, "ENV1"))
+  mu <- matrix(stats::rnorm(C * p, 0, 0.8), C, p)
+  G <- mu[as.integer(clades), ] + matrix(stats::rnorm(n * p), n, p)
+  sig <- sample.int(p, n_cons + n_spec); cons <- sig[seq_len(n_cons)]; spec <- sig[-seq_len(n_cons)]
+  for (j in cons) G[, j] <- G[, j] + beta * (E - mean(E))
+  for (j in spec) { i <- clades == "C1"; G[i, j] <- G[i, j] + 1.2 * beta * E[i] }
+  G <- scale(G); colnames(G) <- paste0("SNP", seq_len(p))
+  truth_assoc <- seq_len(p) %in% sig; truth_cons <- seq_len(p) %in% cons
+  mu0 <- matrix(stats::rnorm(C * 300L, 0, 0.8), C, 300L)
+  Gn <- mu0[as.integer(clades), ] + matrix(stats::rnorm(n * 300L), n, 300L)
+  pcs <- stats::prcomp(scale(Gn), rank. = 3L)$x
+
+  lf <- run_baseline_lfmm2(G, Em, K_lat = 3L)
+  q_lf <- stats::p.adjust(lf$p_value, "BH"); sel <- q_lf < 0.10
+  scan_on <- function(idx) {
+    suppressWarnings(idacco_scan(G = G[, idx, drop = FALSE], E = Em, clades = clades, demo_pcs = pcs, ortho_method = "fwl",
+      equiv_method = "pairwise_iut", delta_equiv = 0.45, n_boot_equiv = 50L, resampling = "none",
+      include_weak_clades = TRUE, n_threads = N_THREADS, seed = BASE_SEED))$results
+  }
+  r_all <- scan_on(seq_len(p))
+  fdp <- function(call, truth) if (sum(call) == 0) NA_real_ else mean(!truth[call])
+  pw  <- function(call, truth) mean(call[truth])
+  out <- list()
+  call_lf <- q_lf < 0.05
+  out$lfmm2_alone <- c(fdp_assoc = fdp(call_lf, truth_assoc), power_assoc = pw(call_lf, truth_assoc),
+                       fdp_cons = NA, power_cons = NA, n_calls = sum(call_lf))
+  call_id <- r_all$q_assoc < 0.05 & !is.na(r_all$q_assoc); cons_id <- r_all$classification == "clade_consistent_GEA"
+  out$idacco_alone <- c(fdp_assoc = fdp(call_id, truth_assoc), power_assoc = pw(call_id, truth_assoc),
+                        fdp_cons = fdp(cons_id, truth_cons), power_cons = pw(cons_id, truth_cons), n_calls = sum(call_id))
+  if (sum(sel) >= 5L) {
+    r_sel <- scan_on(which(sel))
+    call2 <- rep(FALSE, p); cons2 <- rep(FALSE, p)
+    call2[which(sel)] <- r_sel$q_assoc < 0.05 & !is.na(r_sel$q_assoc)
+    cons2[which(sel)] <- r_sel$classification == "clade_consistent_GEA"
+  } else { call2 <- cons2 <- rep(FALSE, p) }
+  out$two_stage <- c(fdp_assoc = fdp(call2, truth_assoc), power_assoc = pw(call2, truth_assoc),
+                     fdp_cons = fdp(cons2, truth_cons), power_cons = pw(cons2, truth_cons), n_calls = sum(call2))
+  do.call(rbind, lapply(names(out), function(m) data.frame(rep = rep_i, method = m, t(out[[m]]), row.names = NULL)))
+}
+
+reps_ts <- do.call(rbind, lapply(seq_len(N_REP_TS), function(r) tryCatch(one_rep_ts(r), error = function(e) NULL)))
+summ_ts <- do.call(rbind, lapply(split(reps_ts, reps_ts$method), function(d) data.frame(
+  method = d$method[1L],
+  fdp_assoc = mean(d$fdp_assoc, na.rm = TRUE), power_assoc = mean(d$power_assoc, na.rm = TRUE),
+  fdp_cons = mean(d$fdp_cons, na.rm = TRUE), power_cons = mean(d$power_cons, na.rm = TRUE),
+  n_calls = mean(d$n_calls, na.rm = TRUE), n_rep_fdp_defined = sum(is.finite(d$fdp_assoc))
+)))
+rownames(summ_ts) <- NULL
+write.csv(reps_ts, file.path(OUT_DIR, "two_stage_replicates.csv"), row.names = FALSE)
+write.csv(summ_ts, file.path(OUT_DIR, "two_stage_summary.csv"),    row.names = FALSE)
+saveRDS(list(reps = reps_ts, summ = summ_ts), file.path(OUT_DIR, "two_stage_bundle.rds"))
+
+show_tbl(summ_ts, "Section 3: False discovery proportion and power of LFMM2, IDACCO, and two-stage screening.")
+```
+
+---
+
+# 4. CR2 + Satterthwaite Prototype Comparison (Table S14b)
+
+```{r sec4_cr2_prototype}
+N_REP_FC <- if (quick) 2L else 12L
+B_PER    <- if (quick) 49L else 199L
+B_POOL   <- if (quick) 19L else 49L
+webb     <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+draw_m   <- function(G) if (G < 12L) sample(webb, G, replace = TRUE) else sample(c(-1, 1), G, replace = TRUE)
+
+clade_stats <- function(Sxy, Sxx_g, G) {
+  Sxx  <- sum(Sxx_g); beta <- colSums(Sxy) / Sxx; S <- Sxy - outer(Sxx_g, beta)
+  list(beta = beta, v = (G / (G - 1)) * colSums(S^2) / Sxx^2)
+}
+cr2_prep <- function(x, cl, G) {
+  n <- length(x); x <- x - mean(x); Sxx <- sum(x^2)
+  w <- numeric(n); Aa <- matrix(0, n, G)
+  for (g in seq_len(G)) {
+    idx <- which(cl == g); ng <- length(idx)
+    H <- matrix(1 / n, ng, ng) + tcrossprod(x[idx]) / Sxx
+    ev <- eigen(diag(ng) - H, symmetric = TRUE)
+    A <- ev$vectors %*% (t(ev$vectors) / sqrt(pmax(ev$values, 1e-10)))
+    w[idx] <- A %*% x[idx]
+  }
+  for (g in seq_len(G)) {
+    idx <- which(cl == g); ng <- length(idx)
+    M <- matrix(0, n, ng); M[cbind(idx, seq_len(ng))] <- 1
+    M <- M - 1 / n - outer(x, x[idx]) / Sxx
+    Aa[, g] <- M %*% w[idx]
+  }
+  trP <- sum(Aa^2); trP2 <- sum(crossprod(Aa)^2)
+  list(x = x, w = w, Sxx = Sxx, nu = trP^2 / trP2)
+}
+pool_fe <- function(bm, vm) {
+  w <- 1 / vm; W <- colSums(w); bfe <- colSums(w * bm) / W
+  list(z2 = bfe^2 * W, Q = colSums(w * sweep(bm, 2, bfe)^2), a = sweep(w, 2, W, "/"))
+}
+
+one_rep_fc <- function(k_cl, rep_i, C = 4L, n_per = 200L, p = 400L, n_sig = 40L, beta = 0.25, cl_var = 0.5, e_cl = 0.6) {
+  set.seed(BASE_SEED + 104729L * rep_i + k_cl)
+  Sxy <- vector("list", C); Sxx_g <- vector("list", C); cr2 <- vector("list", C)
+  bm <- vm <- v2 <- matrix(0, C, p)
+  for (c in seq_len(C)) {
+    cl <- rep(seq_len(k_cl), length.out = n_per)
+    E  <- sqrt(e_cl) * stats::rnorm(k_cl)[cl] + sqrt(1 - e_cl) * stats::rnorm(n_per); E <- as.numeric(scale(E))
+    Y  <- matrix(stats::rnorm(n_per * p), n_per, p) + matrix(stats::rnorm(k_cl * p, 0, sqrt(cl_var)), k_cl, p)[cl, ]
+    Y[, seq_len(n_sig)] <- Y[, seq_len(n_sig)] + beta * E
+    Y  <- scale(Y, scale = FALSE)
+    Sxy[[c]]   <- rowsum(E * Y, cl, reorder = FALSE)
+    Sxx_g[[c]] <- as.numeric(rowsum(E^2, cl, reorder = FALSE))
+    st <- clade_stats(Sxy[[c]], Sxx_g[[c]], k_cl); bm[c, ] <- st$beta; vm[c, ] <- st$v
+    cr2[[c]] <- cr2_prep(E, cl, k_cl)
+    R <- Y - outer(cr2[[c]]$x, st$beta)
+    s2 <- rowsum(cr2[[c]]$w * R, cl, reorder = FALSE)
+    v2[c, ] <- colSums(s2^2) / cr2[[c]]$Sxx^2
+  }
+  nu_c <- vapply(cr2, `[[`, numeric(1), "nu")
+  ob <- pool_fe(bm, vm); o2 <- pool_fe(bm, v2)
+  nuf <- colSums((o2$a^2 * v2))^2 / colSums(o2$a^4 * v2^2 / nu_c)
+  p_cr1 <- stats::pchisq(ob$z2, 1, lower.tail = FALSE)
+  p_cr2 <- stats::pf(o2$z2, 1, nuf, lower.tail = FALSE)
+  p_het_cr1 <- stats::pchisq(ob$Q, C - 1, lower.tail = FALSE)
+  zb <- Qb <- matrix(0, max(B_PER, B_POOL), p)
+  for (b in seq_len(nrow(zb))) {
+    bb <- vv <- matrix(0, C, p)
+    for (c in seq_len(C)) {
+      st <- clade_stats(Sxy[[c]] * draw_m(k_cl), Sxx_g[[c]], k_cl); bb[c, ] <- st$beta; vv[c, ] <- st$v
+    }
+    pb <- pool_fe(bb, vv); zb[b, ] <- pb$z2; Qb[b, ] <- pb$Q
+  }
+  pool_p <- function(ref, obs) {
+    ref <- sort(as.numeric(ref))
+    pmax((length(ref) - findInterval(obs, ref, left.open = TRUE)) / length(ref), 1 / (length(ref) + 1))
+  }
+  p_pool_z <- pool_p(zb[seq_len(B_POOL), ], ob$z2); p_pool_Q <- pool_p(Qb[seq_len(B_POOL), ], ob$Q)
+  nul <- seq_len(p) > n_sig; sig <- !nul
+  data.frame(
+    k_clusters = k_cl, rep = rep_i,
+    var_ratio_CR1 = mean(vm[, nul]) / mean(bm[, nul]^2),
+    var_ratio_CR2 = mean(v2[, nul]) / mean(bm[, nul]^2),
+    mean_nu_CR2 = mean(nu_c),
+    FE_CR1_normal_null = mean(p_cr1[nul] < .05),
+    FE_CR2_t_null = mean(p_cr2[nul] < .05),
+    FE_WCRt_pooled_null = mean(p_pool_z[nul] < .05),
+    FE_WCRt_pooled_p001_null = mean(p_pool_z[nul] < .001),
+    Het_CR1_chisq_null = mean(p_het_cr1[nul] < .05),
+    Het_WCRt_pooled_null = mean(p_pool_Q[nul] < .05),
+    FE_CR1_normal_power = mean(p_cr1[sig] < .05),
+    FE_CR2_t_power = mean(p_cr2[sig] < .05),
+    FE_WCRt_pooled_power = mean(p_pool_z[sig] < .05)
+  )
+}
+
+rows_fc <- list()
+for (k in c(5L, 8L, 12L, 20L)) for (r in seq_len(N_REP_FC)) rows_fc[[length(rows_fc) + 1L]] <- one_rep_fc(k, r)
+rep_fc <- do.call(rbind, rows_fc)
+sum_fc <- aggregate(. ~ k_clusters, rep_fc[, setdiff(colnames(rep_fc), "rep")], mean)
+
+write.csv(rep_fc, file.path(OUT_DIR, "fewcluster_replicates.csv"), row.names = FALSE)
+write.csv(sum_fc, file.path(OUT_DIR, "fewcluster_summary.csv"),    row.names = FALSE)
+show_tbl(sum_fc, "Section 4: CR1 vs. CR2 + Satterthwaite vs. pooled wild cluster bootstrap-t prototype (Table S14b).")
+```
+
+---
+
+# 5. Experiment 7: Streaming C++17 `idacco_wcb()` Validation (`v1.0.0`, Table 5)
+
+Validates the packaged streaming $O(p)$-memory C++17/OpenMP `idacco_wcb()` engine (`pool_method = "design"`, `cov_method = "cr3"`, `exact_reproj = TRUE`) across $k_c \in \{6, 8, 12, 20\}$ clusters per clade and $q \in \{1, 2\}$ environments (with 2 within-clade nuisance PCs), reporting fixed-effect, $q = 2$ `max_t`, heterogeneity, and single-clade calibration and power, plus polygenic-preserving GC calibration (`gc` vs. `trimmed_gc` vs. `ldsc_gc`).
+
+```{r sec5_wcb_validation}
+N_REP_WCB <- if (quick) 3L else 40L
+B_WCB     <- if (quick) 49L else 99L
+
+one_rep_wcb <- function(k_cl, rep_i, q = 1L, C = 4L, n_per = 200L, p = 400L, n_sig = 40L, beta = 0.25, cl_var = 0.5, e_cl = 0.6) {
+  set.seed(BASE_SEED + 104729L * rep_i + k_cl + 7L * q)
+  n <- C * n_per; clade <- rep(paste0("c", seq_len(C)), each = n_per)
+  cl_in <- rep(seq_len(k_cl), length.out = n_per)
+  cluster <- paste(clade, rep(cl_in, C), sep = "_")
+  E <- matrix(0, n, q); Y <- matrix(0, n, p); K <- matrix(0, n, 2L)
+  for (c in seq_len(C)) {
+    ix <- which(clade == paste0("c", c))
+    K[ix, ] <- matrix(stats::rnorm(n_per * 2L), n_per, 2L) + 0.4 * matrix(stats::rnorm(k_cl * 2L), k_cl, 2L)[cl_in, ]
+    for (j in seq_len(q)) {
+      e <- sqrt(e_cl) * stats::rnorm(k_cl)[cl_in] + sqrt(1 - e_cl) * stats::rnorm(n_per)
+      E[ix, j] <- as.numeric(scale(e))
+    }
+    Y[ix, ] <- matrix(stats::rnorm(n_per * p), n_per, p) +
+               matrix(stats::rnorm(k_cl * p, 0, sqrt(cl_var)), k_cl, p)[cl_in, ] +
+               0.25 * (K[ix, ] %*% matrix(stats::rnorm(2L * p), 2L, p))
+    Y[ix, seq_len(n_sig)] <- Y[ix, seq_len(n_sig)] + beta * E[ix, 1L]
+  }
+  r_des <- suppressWarnings(idacco_wcb(
+    Y, E, clade, cluster, K = K, B = B_WCB, method = "pooled",
+    pool_method = "design", cov_method = "cr3", exact_reproj = TRUE,
+    seed = BASE_SEED + rep_i, warn = FALSE, n_threads = N_THREADS
+  ))
+  r_ivw <- suppressWarnings(idacco_wcb(
+    Y, E, clade, cluster, K = K, B = B_WCB, method = "pooled",
+    pool_method = "ivw", cov_method = "cr1", exact_reproj = FALSE,
+    seed = BASE_SEED + rep_i, warn = FALSE, n_threads = N_THREADS
+  ))
+  nul <- seq_len(p) > n_sig
+  q_des <- stats::p.adjust(r_des$p_fe_wcb_pooled, "BH")
+  q_ivw <- stats::p.adjust(r_ivw$p_fe_wcb_pooled, "BH")
+  p_mt  <- if (q == 2L) r_des$p_maxt_wcb_pooled else r_des$p_fe_wcb_pooled
+  q_mt  <- stats::p.adjust(p_mt, "BH")
+  data.frame(
+    q = q, k_clusters = k_cl, rep = rep_i,
+    FE_CR1_null = mean(r_ivw$p_fe_cr1[nul] < .05),
+    FE_WCB_ivw_null = mean(r_ivw$p_fe_wcb_pooled[nul] < .05),
+    FE_WCB_pooled_null = mean(r_des$p_fe_wcb_pooled[nul] < .05),
+    FE_WCB_pooled_p001_null = mean(r_des$p_fe_wcb_pooled[nul] < .001),
+    MaxT_WCB_null = mean(p_mt[nul] < .05),
+    Het_CR1_null = mean(r_ivw$p_het_cr1[nul] < .05),
+    Het_WCB_pooled_null = mean(r_des$p_het_wcb_pooled[nul] < .05),
+    Single_CR1_null = mean(r_ivw$p_single_cr1[nul] < .05),
+    Single_WCB_null = mean(r_des$p_single_wcb_pooled[nul] < .05),
+    FE_CR1_power = mean(r_ivw$p_fe_cr1[!nul] < .05),
+    FE_WCB_pooled_power = mean(r_des$p_fe_wcb_pooled[!nul] < .05),
+    FE_WCB_ivw_BH_power = mean(q_ivw[!nul] < .05),
+    FE_WCB_design_BH_power = mean(q_des[!nul] < .05),
+    MaxT_WCB_BH_power = mean(q_mt[!nul] < .05)
+  )
+}
+
+rows_wcb <- list()
+for (q in 1:2) for (k in c(6L, 8L, 12L, 20L)) for (r in seq_len(N_REP_WCB)) {
+  rows_wcb[[length(rows_wcb) + 1L]] <- one_rep_wcb(k, r, q)
+}
+rep_wcb <- do.call(rbind, rows_wcb)
+sum_wcb <- aggregate(. ~ q + k_clusters, rep_wcb[, setdiff(colnames(rep_wcb), "rep")], mean)
+write.csv(rep_wcb, file.path(OUT_DIR, "wcb_validation_replicates.csv"), row.names = FALSE)
+write.csv(sum_wcb, file.path(OUT_DIR, "wcb_validation_summary.csv"),    row.names = FALSE)
+
+show_tbl(sum_wcb, "Section 5A: Streaming C++17 idacco_wcb() validation (v1.0.0 design + CR3 + exact_reproj vs. CR1 and legacy IVW).")
+
+# Section 5B: Polygenic-safe calibration comparison (gc vs trimmed_gc vs ldsc_gc)
+set.seed(BASE_SEED + 77L)
+p_gc <- 5000L
+ld_sc <- stats::rgamma(p_gc, shape = 2, scale = 2)
+ref_chi <- stats::rchisq(p_gc * 20L, df = 1)
+obs_chi <- stats::rchisq(p_gc, df = 1) * (1.60 + 0.35 * ld_sc)
+g_gc   <- idacco:::.wcb_gc_stat(obs_chi, ref_chi, method = "pooled", calibrate = "gc")
+g_trim <- idacco:::.wcb_gc_stat(obs_chi, ref_chi, method = "pooled", calibrate = "trimmed_gc")
+g_ldsc <- idacco:::.wcb_gc_stat(obs_chi, ref_chi, method = "pooled", calibrate = "ldsc_gc", ld_scores = ld_sc)
+gc_comp <- data.frame(
+  Method = c("gc (median)", "trimmed_gc", "ldsc_gc (intercept)"),
+  True_Confounding_Lambda0 = 1.60,
+  Estimated_Lambda = round(c(g_gc$lambda, g_trim$lambda, g_ldsc$lambda), 3),
+  Share_BH_q05 = round(c(mean(stats::p.adjust(g_gc$p, "BH") < 0.05),
+                         mean(stats::p.adjust(g_trim$p, "BH") < 0.05),
+                         mean(stats::p.adjust(g_ldsc$p, "BH") < 0.05)), 4),
+  stringsAsFactors = FALSE
+)
+write.csv(gc_comp, file.path(OUT_DIR, "wcb_gc_calibration_summary.csv"), row.names = FALSE)
+show_tbl(gc_comp, "Section 5B: Calibration under confounding (lambda_0 = 1.60) + LD-proportional polygenic signal.")
+```
+
+```{r session_info}
+sessionInfo()
+```

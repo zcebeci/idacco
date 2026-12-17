@@ -1,0 +1,516 @@
+---
+title: "04. Empirical Case Study 2: North American Gray Wolf (N = 88) — idacco v1.0.0"
+author: "Zeynel Cebeci"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    code_folding: show
+params:
+  data_dir: "data"
+  out_dir: "outputs/04_empirical_wolf"
+  bfile_prefix: "americangraywolf"
+  env_file: "wolf_env_clean.tsv"
+  meta_file: "wolf_metadata.tsv"
+  bayenv_file: "americangraywolf_bayesenv2.txt"
+  n_threads: 8
+  n_resamp: 99
+  n_boot_equiv: 300
+  delta_equiv: 0.45
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = TRUE,
+  message = TRUE,
+  fig.width = 8,
+  fig.height = 4.8
+)
+library(idacco)
+```
+
+## 1. Study Design and Input Validation
+
+This reproducible workflow applies `idacco` (`v1.0.0`) to the individual-level North American gray wolf (*Canis lupus*) dataset of Schweizer et al. (2016) (38 autosomes, 26,674 QC-passed SNPs, individual GPS coordinates, and bioclimatic/vegetation predictors) and compares clade-conditional results against published Bayenv2 Bayes factors (`americangraywolf_bayesenv2.txt`).
+
+* **Four-clade wild-species design ($N = 88$):**
+  * `BorealForest` ($n = 34$), `WestForest` ($n = 23$), `Arctic_All` ($n = 16$), and `AtlanticForest` ($n = 15$).
+  * One individual (`HA_CB215.CEL`) carrying a `-9999` GIS missing-value sentinel in `BIO4` (which otherwise induces $h_{ii} = 0.969$ leverage in `Arctic_All`) and five individuals from `Pop_5_BritishColumbia` ($n < 8$) are excluded.
+* **Individual-level sampling:** Because individuals have unique GPS coordinates without sampling clusters (`N_Clusters = 0`), `idacco_scan()` (SVD-FWL + HC1 sandwich covariance + Freedman–Lane residual permutation) is the appropriate inference engine rather than `idacco_wcb_scan()`.
+
+```{r check_paths}
+bfile_path  <- file.path(params$data_dir, params$bfile_prefix)
+env_path    <- file.path(params$data_dir, params$env_file)
+meta_path   <- file.path(params$data_dir, params$meta_file)
+bayenv_path <- file.path(params$data_dir, params$bayenv_file)
+
+# Auto-create cleaned wolf_env_clean.tsv from raw wolf_env.tsv if not yet present
+if (!file.exists(env_path) && basename(env_path) == "wolf_env_clean.tsv") {
+  raw_env_path <- file.path(params$data_dir, "wolf_env.tsv")
+  if (file.exists(raw_env_path)) {
+    w_raw <- utils::read.table(raw_env_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+    bad_9999 <- apply(w_raw[, -1L, drop = FALSE], 1L, function(r) any(r == -9999, na.rm = TRUE))
+    w_clean <- w_raw[!bad_9999, , drop = FALSE]
+    utils::write.table(w_clean, env_path, sep = "\t", quote = FALSE, row.names = FALSE)
+    message("Generated cleaned environmental file (excluded -9999 sentinel rows): ", env_path)
+  }
+}
+
+req_files <- c(
+  paste0(bfile_path, ".bed"),
+  paste0(bfile_path, ".bim"),
+  paste0(bfile_path, ".fam"),
+  env_path,
+  meta_path,
+  bayenv_path
+)
+missing_files <- req_files[!file.exists(req_files)]
+if (length(missing_files) > 0L) {
+  stop("Missing input file(s):\n  ", paste(missing_files, collapse = "\n  "),
+       "\nSet params$data_dir to the directory containing the wolf dataset.")
+}
+
+meta <- utils::read.table(meta_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+cat("Data directory:", normalizePath(params$data_dir), "\n")
+print(table(meta$Clade4, meta$Keep_4Clade))
+```
+
+---
+
+## 2. Stage 1: `idacco_prep()` (LD Pruning, LOCO PCA, GRM, Geodesic dbMEM)
+
+To avoid over-conditioning small clades ($n_c = 15\text{–}34$), the primary model uses `n_pcs = 2L` LOCO principal components (`spatial_dbmem = NULL`, `kinship_pcs = NULL`), while `PCA2 + Kinship (2)` and `PCA2 + dbMEM` are evaluated explicitly in Stage 3 feasibility diagnostics.
+
+```{r stage1_prep}
+prep_all <- idacco_prep(
+  bfile      = bfile_path,
+  env_file   = env_path,
+  coord_cols = c("LON", "LAT"),
+  coord_type = "lonlat",
+  clades     = NULL,
+  k_clades   = 4L,
+  ld_prune   = TRUE,
+  r2_max     = 0.20,
+  use_loco   = TRUE,
+  n_pcs      = 2L,
+  n_kin_pcs  = 2L,
+  maf_min    = 0.05,
+  geno_max   = 0.10,
+  n_threads  = params$n_threads
+)
+
+idx_m <- match(as.character(prep_all$fam$IID), meta$IID)
+stopifnot(!anyNA(idx_m))
+keep_4c <- as.logical(meta$Keep_4Clade[idx_m]) & !is.na(meta$Clade4[idx_m]) &
+           meta$Clade4[idx_m] %in% c("BorealForest", "WestForest", "Arctic_All", "AtlanticForest")
+if (!all(keep_4c)) {
+  message("Explicitly excluding ", sum(!keep_4c), " individuals outside the 4 retained clades (e.g. Pop_5_BritishColumbia).")
+  prep_all$G     <- prep_all$G[keep_4c, , drop = FALSE]
+  if (!is.null(prep_all$G_raw)) prep_all$G_raw <- prep_all$G_raw[keep_4c, , drop = FALSE]
+  prep_all$E     <- prep_all$E[keep_4c, , drop = FALSE]
+  prep_all$fam   <- prep_all$fam[keep_4c, , drop = FALSE]
+  if (!is.null(prep_all$demo_pcs))      prep_all$demo_pcs      <- prep_all$demo_pcs[keep_4c, , drop = FALSE]
+  if (!is.null(prep_all$kinship_pcs))   prep_all$kinship_pcs   <- prep_all$kinship_pcs[keep_4c, , drop = FALSE]
+  if (!is.null(prep_all$spatial_dbmem)) prep_all$spatial_dbmem <- prep_all$spatial_dbmem[keep_4c, , drop = FALSE]
+  if (!is.null(prep_all$loco_pcs))      prep_all$loco_pcs      <- lapply(prep_all$loco_pcs, function(m) m[keep_4c, , drop = FALSE])
+  idx_m <- match(as.character(prep_all$fam$IID), meta$IID)
+}
+prep_all$clades <- factor(
+  meta$Clade4[idx_m],
+  levels = c("BorealForest", "WestForest", "Arctic_All", "AtlanticForest")
+)
+
+cat(sprintf(
+  "Aligned individuals: %d | QC-passed SNPs: %d | Neutral (LD-pruned) SNPs: %d | Chromosomes: %d\n",
+  nrow(prep_all$G), ncol(prep_all$G), length(prep_all$neutral_idx),
+  length(unique(prep_all$bim$CHR))
+))
+print(table(prep_all$clades))
+
+subset_env <- function(prep_obj, env_name) {
+  p2 <- prep_obj
+  p2$E          <- prep_obj$E[, env_name, drop = FALSE]
+  p2$env_center <- prep_obj$env_center[env_name]
+  p2$env_scale  <- prep_obj$env_scale[env_name]
+  p2
+}
+```
+
+---
+
+## 3. Pre-Scan Feasibility (`idacco_feasibility`) and Margin Sensitivity
+
+```{r feasibility_compare}
+primary_envs <- c("BIO1", "BIO12", "BIO4", "NDVIM")
+feas_rows <- list()
+feas_pca_list <- list()
+
+for (ev in primary_envs) {
+  pe <- subset_env(prep_all, ev)
+
+  f_pca <- idacco_feasibility(
+    prep = pe, n_snp = 600L, delta_equiv = params$delta_equiv,
+    alpha = 0.05, power = 0.80, n_threads = params$n_threads,
+    ortho_method = "fwl", spatial_dbmem = NULL, kinship_pcs = NULL
+  )
+  feas_pca_list[[ev]] <- f_pca
+
+  f_kin <- idacco_feasibility(
+    prep = pe, n_snp = 600L, delta_equiv = params$delta_equiv,
+    alpha = 0.05, power = 0.80, n_threads = params$n_threads,
+    ortho_method = "fwl", spatial_dbmem = NULL
+  )
+
+  f_mem <- idacco_feasibility(
+    prep = pe, n_snp = 600L, delta_equiv = params$delta_equiv,
+    alpha = 0.05, power = 0.80, n_threads = params$n_threads,
+    ortho_method = "fwl", kinship_pcs = NULL
+  )
+
+  for (nm in c("PCA2", "PCA2_Kin2", "PCA2_dbMEM")) {
+    obj <- switch(nm, PCA2 = f_pca, PCA2_Kin2 = f_kin, PCA2_dbMEM = f_mem)
+    feas_rows[[length(feas_rows) + 1L]] <- data.frame(
+      Env            = ev,
+      Model          = nm,
+      Min_Overlap    = min(obj$clade$Overlap, na.rm = TRUE),
+      Med_Overlap    = stats::median(obj$clade$Overlap, na.rm = TRUE),
+      SE_Pooled      = obj$pooled$SE_Pooled[1L],
+      MDE_Pooled_05  = obj$pooled$MDE_Pooled[1L],
+      Med_Delta_Min  = obj$summary$median_delta_min,
+      Feasible_Pairs = sprintf("%d/%d", obj$summary$n_pairs_feasible, obj$summary$n_pairs),
+      stringsAsFactors = FALSE
+    )
+  }
+}
+
+feas_summary <- do.call(rbind, feas_rows)
+knitr::kable(feas_summary, digits = 3, caption = "Pre-scan feasibility across 4 environments x 3 nuisance models (N = 88, 4 clades).")
+
+deltas <- c(0.45, 1.0, 1.5, 2.0, 2.5)
+delta_tbl <- do.call(rbind, lapply(names(feas_pca_list), function(ev) {
+  dmin <- feas_pca_list[[ev]]$pairs$Delta_Min
+  vals <- vapply(deltas, function(d) sprintf("%d/%d", sum(dmin <= d, na.rm = TRUE), length(dmin)), character(1L))
+  as.data.frame(as.list(c(
+    Env = ev,
+    Med_Delta_Min = round(stats::median(dmin, na.rm = TRUE), 3),
+    stats::setNames(vals, paste0("d_", deltas))
+  )), stringsAsFactors = FALSE)
+}))
+knitr::kable(delta_tbl, caption = "Equivalence margin sensitivity across 6 clade pairs (PCA2).")
+```
+
+---
+
+## 4. Genome-Wide Clade-Conditional GEA Scans (`idacco_scan`)
+
+```{r run_scans}
+scans <- list()
+scan_summary_rows <- list()
+
+for (ev in primary_envs) {
+  pe <- subset_env(prep_all, ev)
+  res <- idacco_scan(
+    prep           = pe,
+    spatial_dbmem  = NULL,
+    kinship_pcs    = NULL,
+    use_loco       = TRUE,
+    ortho_method   = "fwl",
+    small_sample_t = FALSE,
+    het_method     = "gc",
+    resampling     = "auto",
+    n_resamp       = params$n_resamp,
+    delta_equiv    = params$delta_equiv,
+    equiv_method   = "pairwise_iut",
+    n_boot_equiv   = params$n_boot_equiv,
+    fdr_method     = "BH",
+    fdr_thresh     = 0.05,
+    seed           = 2026L,
+    n_threads      = params$n_threads
+  )
+  scans[[ev]] <- res
+  df <- res$results
+
+  cls_tab <- table(factor(df$classification, levels = c(
+    "clade_consistent_GEA",
+    "association_equivalence_unresolved",
+    "heterogeneous_GEA",
+    "single_clade_signal_candidate",
+    "insufficient_evidence",
+    "not_estimable"
+  )))
+
+  scan_summary_rows[[ev]] <- data.frame(
+    Env              = ev,
+    N_SNP            = nrow(df),
+    Lambda_RE        = round(res$global_lambda, 3),
+    Lambda_RE_Raw    = round(stats::median(df$w_re, na.rm = TRUE) / stats::qchisq(0.5, df = 1L), 3),
+    Het_Lambda       = if ("het_lambda" %in% colnames(df)) round(df$het_lambda[1L], 3) else NA_real_,
+    N_qRE_lt_05      = sum(df$q_re < 0.05, na.rm = TRUE),
+    N_qAssoc_lt_05   = sum(df$q_assoc < 0.05, na.rm = TRUE),
+    N_pRE_lt_1e4     = sum(df$p_re < 1e-4, na.rm = TRUE),
+    Clade_Consistent = as.integer(cls_tab["clade_consistent_GEA"]),
+    Assoc_Unresolved = as.integer(cls_tab["association_equivalence_unresolved"]),
+    Heterogeneous    = as.integer(cls_tab["heterogeneous_GEA"]),
+    Single_Clade     = as.integer(cls_tab["single_clade_signal_candidate"]),
+    stringsAsFactors = FALSE
+  )
+}
+
+scan_summary <- do.call(rbind, scan_summary_rows)
+knitr::kable(scan_summary, row.names = FALSE, caption = "Genome-wide idacco_scan summary (N = 88, 4 clades, SVD-FWL + Freedman-Lane).")
+
+# v1.0.0 HC3 + per-clade F(q, nu_c) comparison across all 4 environments
+hc3_rows <- list()
+for (ev in primary_envs) {
+  pe <- subset_env(prep_all, ev)
+  r_hc3 <- idacco_scan(
+    prep = pe, spatial_dbmem = NULL, kinship_pcs = NULL,
+    use_loco = TRUE, ortho_method = "fwl",
+    cov_method = "hc3_cr3", clade_ref = "f",
+    het_method = "gc", resampling = "none", n_resamp = 0L,
+    delta_equiv = params$delta_equiv, equiv_method = "pairwise_iut",
+    n_boot_equiv = params$n_boot_equiv, fdr_method = "BH", fdr_thresh = 0.05,
+    seed = 2026L, n_threads = params$n_threads
+  )
+  d3 <- r_hc3$results
+  hc3_rows[[ev]] <- data.frame(
+    Env = ev,
+    HC1_qRE_lt_05 = scan_summary$N_qRE_lt_05[scan_summary$Env == ev],
+    HC3_qRE_lt_05 = sum(d3$q_re < 0.05, na.rm = TRUE),
+    HC1_Single_Clade = scan_summary$Single_Clade[scan_summary$Env == ev],
+    HC3_F_Single_Clade = sum(d3$classification == "single_clade_signal_candidate", na.rm = TRUE),
+    HC3_Lambda_RE_Raw = round(stats::median(d3$w_re, na.rm = TRUE) / stats::qchisq(0.5, df = 1L), 3),
+    stringsAsFactors = FALSE
+  )
+}
+hc1_vs_hc3_tbl <- do.call(rbind, hc3_rows)
+knitr::kable(hc1_vs_hc3_tbl, row.names = FALSE,
+             caption = "Comparison of HC1 vs. v1.0.0 leverage-robust HC3 + per-clade F(q, nu_c) across the 4 wolf variables.")
+```
+
+### 4.1 Reduced Forest-Only Scan: `TREE` (3 Clades, $N = 72$)
+
+```{r scan_tree_forest}
+forest_mask <- as.character(prep_all$clades) != "Arctic_All"
+prep_forest <- prep_all
+prep_forest$G             <- prep_all$G[forest_mask, , drop = FALSE]
+prep_forest$G_raw         <- prep_all$G_raw[forest_mask, , drop = FALSE]
+prep_forest$E             <- prep_all$E[forest_mask, "TREE", drop = FALSE]
+prep_forest$fam           <- prep_all$fam[forest_mask, , drop = FALSE]
+prep_forest$coords        <- prep_all$coords[forest_mask, , drop = FALSE]
+prep_forest$clades        <- droplevels(prep_all$clades[forest_mask])
+prep_forest$demo_pcs      <- prep_all$demo_pcs[forest_mask, , drop = FALSE]
+prep_forest$kinship_pcs   <- prep_all$kinship_pcs[forest_mask, , drop = FALSE]
+prep_forest$spatial_dbmem <- if (!is.null(prep_all$spatial_dbmem)) prep_all$spatial_dbmem[forest_mask, , drop = FALSE] else NULL
+if (!is.null(prep_all$loco_pcs)) {
+  prep_forest$loco_pcs <- lapply(prep_all$loco_pcs, function(m) m[forest_mask, , drop = FALSE])
+}
+
+res_tree <- idacco_scan(
+  prep = prep_forest, spatial_dbmem = NULL, kinship_pcs = NULL,
+  use_loco = TRUE, ortho_method = "fwl", small_sample_t = FALSE, het_method = "gc",
+  resampling = "auto", n_resamp = params$n_resamp,
+  delta_equiv = params$delta_equiv, equiv_method = "pairwise_iut", n_boot_equiv = params$n_boot_equiv,
+  seed = 2026L, n_threads = params$n_threads
+)
+cat("TREE (3 Forest Clades, N =", nrow(prep_forest$G), ") | Lambda_RE =",
+    round(res_tree$global_lambda, 3), "| Lambda_RE_Raw =",
+    round(stats::median(res_tree$results$w_re, na.rm = TRUE) / stats::qchisq(0.5, df = 1L), 3), "\n")
+print(table(res_tree$results$classification))
+```
+
+### 4.2 Sensitivity to `NDVIM = 0` Observations (Identical Scan Settings)
+
+```{r ndvim_sensitivity}
+w_env_clean <- utils::read.table(env_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+run_ndvim_sens <- function(df_sub, label, tmp_file) {
+  utils::write.table(df_sub, tmp_file, sep = "\t", quote = FALSE, row.names = FALSE)
+  pr <- idacco_prep(
+    bfile = bfile_path, env_file = tmp_file,
+    coord_cols = c("LON", "LAT"), coord_type = "lonlat",
+    clades = NULL, k_clades = 4L, ld_prune = TRUE, r2_max = 0.20,
+    use_loco = TRUE, n_pcs = 2L, n_kin_pcs = 2L,
+    maf_min = 0.05, geno_max = 0.10, n_threads = params$n_threads
+  )
+  pr$clades <- factor(
+    meta$Clade4[match(as.character(pr$fam$IID), meta$IID)],
+    levels = c("BorealForest", "WestForest", "Arctic_All", "AtlanticForest")
+  )
+  pr <- subset_env(pr, "NDVIM")
+  res <- idacco_scan(
+    prep = pr, spatial_dbmem = NULL, kinship_pcs = NULL,
+    use_loco = TRUE, ortho_method = "fwl", small_sample_t = FALSE, het_method = "gc",
+    resampling = "auto", n_resamp = params$n_resamp,
+    delta_equiv = params$delta_equiv, equiv_method = "pairwise_iut", n_boot_equiv = params$n_boot_equiv,
+    fdr_method = "BH", fdr_thresh = 0.05, seed = 2026L, n_threads = params$n_threads
+  )
+  d <- res$results
+  data.frame(
+    Arm           = label,
+    N             = nrow(pr$G),
+    Arctic_N      = sum(pr$clades == "Arctic_All"),
+    WestForest_N  = sum(pr$clades == "WestForest"),
+    Lambda_RE     = round(res$global_lambda, 3),
+    Lambda_RE_Raw = round(stats::median(d$w_re, na.rm = TRUE) / stats::qchisq(0.5, df = 1L), 3),
+    N_qRE_lt_05   = sum(d$q_re < 0.05, na.rm = TRUE),
+    N_qAssoc_05   = sum(d$q_assoc < 0.05, na.rm = TRUE),
+    N_pRE_lt_1e4  = sum(d$p_re < 1e-4, na.rm = TRUE),
+    Unresolved    = sum(d$classification == "association_equivalence_unresolved", na.rm = TRUE),
+    Heterogeneous = sum(d$classification == "heterogeneous_GEA", na.rm = TRUE),
+    Single_Clade  = sum(d$classification == "single_clade_signal_candidate", na.rm = TRUE),
+    stringsAsFactors = FALSE
+  )
+}
+
+ndvi_sens_tbl <- rbind(
+  run_ndvim_sens(
+    w_env_clean[!(w_env_clean$IID %in% c("WW_NW32.CEL", "WW_KNP19.CEL")), , drop = FALSE],
+    "ArmA_Excl_WF_zeros", file.path(tempdir(), "wolf_env_ndvi_noWF0.tsv")
+  ),
+  run_ndvim_sens(
+    w_env_clean[w_env_clean$NDVIM > 0, , drop = FALSE],
+    "ArmB_Excl_all_NDVIM_zeros", file.path(tempdir(), "wolf_env_ndvi_pos.tsv")
+  )
+)
+knitr::kable(ndvi_sens_tbl, row.names = FALSE, caption = "NDVIM = 0 sensitivity controls (identical scan settings: auto / 99 / 300).")
+```
+
+---
+
+## 5. Independent Comparison with Bayenv2 (Schweizer et al. 2016)
+
+```{r bayenv2_compare}
+be <- utils::read.table(bayenv_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+be$key <- paste0(be$CHR, ":", be$BP)
+
+comp_rows <- list()
+bayenv_merged <- list()
+
+for (ev in primary_envs) {
+  df <- scans[[ev]]$results
+  df$key <- paste0(df$CHR, ":", df$BP)
+  m_be <- merge(df, be[, c("key", ev)], by = "key", all = FALSE)
+  names(m_be)[ncol(m_be)] <- "Bayenv2_BF"
+  m_be$neglog10_pRE <- -log10(pmax(m_be$p_re, 1e-300))
+  m_be$log10_BF     <- log10(pmax(m_be$Bayenv2_BF, 1e-12))
+  bayenv_merged[[ev]] <- m_be
+
+  rho_all <- suppressWarnings(stats::cor(m_be$neglog10_pRE, m_be$log10_BF, method = "spearman", use = "complete.obs"))
+  be_hi   <- m_be$Bayenv2_BF > 10
+  n_be_hi <- sum(be_hi, na.rm = TRUE)
+
+  top1_id  <- m_be$p_re <= stats::quantile(m_be$p_re, 0.01, na.rm = TRUE)
+  top1_be  <- m_be$Bayenv2_BF >= stats::quantile(m_be$Bayenv2_BF, 0.99, na.rm = TRUE)
+  ov_top1  <- sum(top1_id & top1_be, na.rm = TRUE)
+  exp_top1 <- nrow(m_be) * 0.01 * 0.01
+
+  comp_rows[[ev]] <- data.frame(
+    Env                = ev,
+    Matched_SNPs       = nrow(m_be),
+    Spearman_rho       = round(rho_all, 3),
+    Bayenv2_BF_gt_10   = n_be_hi,
+    BF10_pRE_lt_05     = if (n_be_hi > 0L) sum(m_be$p_re[be_hi] < 0.05, na.rm = TRUE) else 0L,
+    BF10_pRE_lt_1e3    = if (n_be_hi > 0L) sum(m_be$p_re[be_hi] < 1e-3, na.rm = TRUE) else 0L,
+    BF10_pHet_lt_05    = if (n_be_hi > 0L) sum(m_be$p_het[be_hi] < 0.05, na.rm = TRUE) else 0L,
+    Top1pct_Overlap    = ov_top1,
+    Top1pct_FoldEnrich = round(ov_top1 / max(exp_top1, 1e-6), 2),
+    stringsAsFactors   = FALSE
+  )
+}
+
+comp_tbl <- do.call(rbind, comp_rows)
+knitr::kable(comp_tbl, row.names = FALSE, caption = "Independent comparison between idacco (4-clade SVD-FWL) and Bayenv2 (Schweizer et al. 2016).")
+```
+
+---
+
+
+---
+
+## 6. Nuisance-Projected BIO4 Null Simulation: HC1 vs. HC3 Under Sentinel Leverage (Table S18)
+
+To verify the leverage mechanism on the nuisance-projected design (2 global neutral genetic PCs + intercept, `use_loco = FALSE` because synthetic null SNPs have no chromosome assignment) rather than raw `BIO4`, we simulate 20,000 null SNPs in `Arctic_All` with and without the sentinel individual `HA_CB215.CEL` (`BIO4 = -9999`) and compare `HC1` against `HC3`.
+
+```{r bio4_projected_null_sim}
+sim_proj_bio4 <- function(env_p, label, n_sim = 20000L, seed = 2026L) {
+  if (!file.exists(env_p)) return(NULL)
+  pr <- suppressWarnings(idacco_prep(
+    bfile = bfile_path, env_file = env_p,
+    coord_cols = c("LON", "LAT"), coord_type = "lonlat",
+    clades = NULL, k_clades = 4L, ld_prune = TRUE, r2_max = 0.20,
+    use_loco = FALSE, n_pcs = 2L, n_kin_pcs = 0L,
+    maf_min = 0.05, geno_max = 0.10, n_threads = params$n_threads
+  ))
+  cl <- meta$Clade4[match(as.character(pr$fam$IID), meta$IID)]
+  ix <- which(cl == "Arctic_All")
+  K  <- cbind(1, pr$demo_pcs[ix, 1:2, drop = FALSE])
+  Q  <- qr.Q(qr(K))
+  M  <- diag(length(ix)) - tcrossprod(Q)
+  x  <- as.numeric(M %*% pr$E[ix, "BIO4"])
+  sxx <- sum(x^2)
+  Xfull <- cbind(K, pr$E[ix, "BIO4"])
+  h <- pmin(0.99, rowSums(qr.Q(qr(Xfull))^2))
+  df_res <- length(ix) - ncol(Xfull)
+  set.seed(seed)
+  Y <- M %*% matrix(stats::rnorm(length(ix) * n_sim), nrow = length(ix), ncol = n_sim)
+  beta  <- as.numeric(crossprod(x, Y)) / sxx
+  res   <- Y - outer(x, beta)
+  v_hc1 <- (length(ix) / df_res) * colSums((x^2) * (res^2)) / (sxx^2)
+  v_hc3 <- colSums((x^2) * ((res / (1 - h))^2)) / (sxx^2)
+  p_hc1 <- stats::pchisq((beta^2) / v_hc1, df = 1, lower.tail = FALSE)
+  p_hc3 <- stats::pchisq((beta^2) / v_hc3, df = 1, lower.tail = FALSE)
+  p_hc3_f <- stats::pf((beta^2) / v_hc3, df1 = 1, df2 = df_res, lower.tail = FALSE)
+  data.frame(
+    Data = label, n = length(ix), max_h = round(max(h), 3),
+    HC1_p05 = round(mean(p_hc1 < 0.05), 4),
+    HC1_p1e4 = round(mean(p_hc1 < 1e-4), 4),
+    HC3_p05 = round(mean(p_hc3 < 0.05), 4),
+    HC3_F_p05 = round(mean(p_hc3_f < 0.05), 4),
+    stringsAsFactors = FALSE
+  )
+}
+
+raw_env_p <- file.path(params$data_dir, "wolf_env.tsv")
+s18_proj <- do.call(rbind, Filter(Negate(is.null), list(
+  sim_proj_bio4(raw_env_p, "With HA_CB215 (projected)"),
+  sim_proj_bio4(env_path,  "Without HA_CB215 (projected)")
+)))
+if (!is.null(s18_proj)) {
+  knitr::kable(s18_proj, row.names = FALSE,
+               caption = "Table S18: Nuisance-projected BIO4 null rejection rates in Arctic_All (20,000 null SNPs).")
+}
+```
+
+## 7. Stage 6: Demographic Sensitivity and Export
+
+```{r stage6_and_save}
+prep_bio1 <- subset_env(prep_all, "BIO1")
+sens_bio1 <- idacco_sensitivity(
+  prep      = prep_bio1,
+  models    = c("pca_fwl", "pca_dbmem_fwl", "pca_dbmem_kin_fwl"),
+  n_threads = params$n_threads
+)
+
+out_dir <- params$out_dir
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+utils::write.csv(feas_summary,  file.path(out_dir, "wolf_feasibility_summary.csv"), row.names = FALSE)
+utils::write.csv(scan_summary,  file.path(out_dir, "wolf_scan_summary.csv"),        row.names = FALSE)
+utils::write.csv(comp_tbl,      file.path(out_dir, "wolf_vs_bayenv2_summary.csv"),  row.names = FALSE)
+utils::write.csv(delta_tbl,     file.path(out_dir, "wolf_delta_sensitivity.csv"),   row.names = FALSE)
+utils::write.csv(ndvi_sens_tbl, file.path(out_dir, "wolf_ndvim_sensitivity.csv"),   row.names = FALSE)
+utils::write.csv(hc1_vs_hc3_tbl, file.path(out_dir, "wolf_hc1_vs_hc3_summary.csv"), row.names = FALSE)
+if (!is.null(s18_proj)) utils::write.csv(s18_proj, file.path(out_dir, "wolf_bio4_hc1_hc3_projected.csv"), row.names = FALSE)
+saveRDS(
+  list(feasibility = feas_pca_list, scans = scans, tree_forest = res_tree,
+       bayenv_merged = bayenv_merged, sens_bio1 = sens_bio1,
+       delta_sensitivity = delta_tbl, ndvim_sensitivity = ndvi_sens_tbl),
+  file.path(out_dir, "wolf_idacco_bundle.rds")
+)
+cat("Outputs written to:", normalizePath(out_dir), "\n")
+```

@@ -1,0 +1,296 @@
+---
+title: "IDACCO Computational Runtime and Peak-Memory Benchmark"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+params:
+  out_dir: "outputs/05_runtime_memory"
+  threads_grid: [1, 4, 8]
+  wcb_B: 999
+  n_reps: 3
+  seed: 2026
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+dir.create(params$out_dir, recursive = TRUE, showWarnings = FALSE)
+
+library(idacco)
+has_peakRAM <- requireNamespace("peakRAM", quietly = TRUE)
+
+max_cores <- max(1L, parallel::detectCores(logical = TRUE))
+t_grid <- unique(pmin(as.integer(params$threads_grid), max_cores))
+t_grid <- sort(unique(c(1L, t_grid)))
+```
+
+## System Environment
+
+```{r sys_info}
+sys_info <- list(
+  os          = paste(Sys.info()[["sysname"]], Sys.info()[["release"]]),
+  machine     = Sys.info()[["machine"]],
+  cores       = max_cores,
+  r_version   = R.version.string,
+  idacco_ver  = as.character(utils::packageVersion("idacco")),
+  has_peakRAM = has_peakRAM,
+  timestamp   = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")
+)
+print(as.data.frame(sys_info))
+```
+
+## Timing and Peak-RAM Measurement Helper
+
+When the `peakRAM` package is installed, peak memory allocation (MiB) is measured directly via `peakRAM::peakRAM()`. Otherwise, the helper falls back to R's internal `gc(reset = TRUE)` peak-heap tracking so the script remains fully reproducible on any platform.
+
+```{r bench_helper}
+measure_run <- function(expr_fn, n_reps = 3L) {
+  times <- numeric(n_reps)
+  peaks <- numeric(n_reps)
+  for (r in seq_len(n_reps)) {
+    gc(FALSE, reset = TRUE)
+    if (has_peakRAM) {
+      res <- peakRAM::peakRAM(expr_fn())
+      times[r] <- as.numeric(res$Elapsed_Time_sec[1L])
+      peaks[r] <- as.numeric(res$Peak_RAM_Used_MiB[1L])
+    } else {
+      t0 <- proc.time()[["elapsed"]]
+      expr_fn()
+      times[r] <- proc.time()[["elapsed"]] - t0
+      g <- gc(FALSE)
+      peaks[r] <- sum(as.numeric(g[, 6L]), na.rm = TRUE)
+    }
+  }
+  list(
+    elapsed_median_sec = stats::median(times, na.rm = TRUE),
+    elapsed_min_sec    = min(times, na.rm = TRUE),
+    peak_ram_mb        = max(peaks, na.rm = TRUE)
+  )
+}
+
+sim_benchmark_cohort <- function(N, C, n_snp, q = 1L, n_clusters = NULL, seed = 2026L) {
+  set.seed(seed)
+  clades <- factor(paste0("C", rep(seq_len(C), length.out = N)))
+  G <- matrix(stats::rbinom(N * n_snp, size = 2L, prob = 0.30), nrow = N, ncol = n_snp)
+  storage.mode(G) <- "double"
+  snp_names <- paste0("SNP", seq_len(n_snp))
+  colnames(G) <- snp_names
+  E <- matrix(stats::rnorm(N * q), nrow = N, ncol = q)
+  colnames(E) <- paste0("E", seq_len(q))
+  demo_pcs <- matrix(stats::rnorm(N * 3L), nrow = N, ncol = 3L)
+  colnames(demo_pcs) <- paste0("PC", 1:3)
+  cluster_id <- NULL
+  if (!is.null(n_clusters) && n_clusters >= 2L) {
+    cluster_id <- character(N)
+    cl_idx <- 1L
+    for (cl in levels(clades)) {
+      ii <- which(clades == cl)
+      k_c <- max(2L, round(n_clusters / C))
+      cluster_id[ii] <- paste0("CL", cl_idx - 1L + rep(seq_len(k_c), length.out = length(ii)))
+      cl_idx <- cl_idx + k_c
+    }
+    cluster_id <- factor(cluster_id)
+  }
+  chr_vec <- rep("1", n_snp)
+  bp_vec  <- seq_len(n_snp) * 1000L
+  bim_df <- data.frame(
+    CHR = chr_vec,
+    SNP = snp_names,
+    CM  = rep(0, n_snp),
+    BP  = bp_vec,
+    A1  = rep("A", n_snp),
+    A2  = rep("G", n_snp),
+    stringsAsFactors = FALSE
+  )
+  prep <- list(
+    G          = G,
+    E          = E,
+    clades     = clades,
+    cluster_id = cluster_id,
+    demo_pcs   = demo_pcs,
+    bim        = bim_df,
+    snp_info   = bim_df[, c("CHR", "SNP", "BP")],
+    chr        = chr_vec,
+    bp         = bp_vec,
+    snp_id     = snp_names,
+    snp_ids    = snp_names
+  )
+  class(prep) <- c("idacco_prep", "list")
+  list(G = G, E = E, demo_pcs = demo_pcs, clades = clades, cluster_id = cluster_id, prep = prep)
+}
+
+run_idacco_scan_bench <- function(dat, ortho_method = "fwl", cov_method = "hc1_cr1", threads = 1L) {
+  idacco::idacco_scan(
+    G            = dat$G,
+    E            = dat$E,
+    clades       = dat$clades,
+    demo_pcs     = dat$demo_pcs,
+    cluster_id   = dat$cluster_id,
+    use_loco     = FALSE,
+    ortho_method = ortho_method,
+    cov_method   = cov_method,
+    equiv_method = "pairwise_iut",
+    delta_equiv  = 0.45,
+    n_threads    = as.integer(threads)
+  )
+}
+
+run_idacco_wcb_bench <- function(dat, B = 999L, threads = 1L) {
+  idacco::idacco_wcb_scan(
+    prep           = dat$prep,
+    env            = colnames(dat$E)[1L],
+    clades         = dat$clades,
+    n_nuisance_pcs = 3L,
+    n_kin_pcs      = 0L,
+    n_dbmem        = 0L,
+    B              = as.integer(B),
+    method         = "pooled",
+    pool_method    = "design",
+    cov_method     = "cr3",
+    exact_reproj   = TRUE,
+    calibrate      = "none",
+    n_threads      = as.integer(threads),
+    verbose        = FALSE,
+    warn           = FALSE
+  )
+}
+```
+
+## Fast Smoke Test (< 2 s)
+
+Verify all scan and WCB-t interfaces on a tiny cohort before launching the full genome-scale workloads.
+
+```{r smoke_test}
+dat_tiny <- sim_benchmark_cohort(N = 90L, C = 3L, n_snp = 50L, q = 2L, n_clusters = 18L, seed = params$seed)
+invisible(run_idacco_scan_bench(dat_tiny, ortho_method = "fwl",     threads = 1L))
+invisible(run_idacco_scan_bench(dat_tiny, ortho_method = "dml_krr", threads = 1L))
+invisible(run_idacco_wcb_bench(dat_tiny,  B = 19L,                  threads = 1L))
+rm(dat_tiny); gc(FALSE)
+message("[OK] Smoke test passed for SVD-FWL, KRR-DML, and Streaming WCB-t.")
+```
+
+## Benchmark 1: AdaptMap-Scale Cohort ($N = 1,468$, $C = 5$, 48 Clusters, $p = 47,555$, $q = 2$)
+
+```{r bench_adaptmap}
+dat_goat <- sim_benchmark_cohort(
+  N = 1468L, C = 5L, n_snp = 47555L, q = 2L, n_clusters = 48L, seed = params$seed
+)
+
+rows <- list()
+for (nt in t_grid) {
+  m_fwl <- measure_run(function() run_idacco_scan_bench(dat_goat, ortho_method = "fwl", threads = nt), n_reps = params$n_reps)
+  rows[[length(rows) + 1L]] <- data.frame(
+    Dataset = "AdaptMap-scale (N=1,468, p=47,555, q=2)",
+    Method  = "SVD-FWL + Pairwise IUT",
+    Threads = nt,
+    Time_sec = m_fwl$elapsed_median_sec,
+    Peak_RAM_MB = m_fwl$peak_ram_mb,
+    stringsAsFactors = FALSE
+  )
+
+  m_dml <- measure_run(function() run_idacco_scan_bench(dat_goat, ortho_method = "dml_krr", threads = nt), n_reps = 1L)
+  rows[[length(rows) + 1L]] <- data.frame(
+    Dataset = "AdaptMap-scale (N=1,468, p=47,555, q=2)",
+    Method  = "KRR-DML (5-fold)",
+    Threads = nt,
+    Time_sec = m_dml$elapsed_median_sec,
+    Peak_RAM_MB = m_dml$peak_ram_mb,
+    stringsAsFactors = FALSE
+  )
+
+  m_wcb <- measure_run(function() run_idacco_wcb_bench(dat_goat, B = params$wcb_B, threads = nt), n_reps = params$n_reps)
+  rows[[length(rows) + 1L]] <- data.frame(
+    Dataset = "AdaptMap-scale (N=1,468, p=47,555, q=1)",
+    Method  = sprintf("Streaming WCB-t (B=%d)", params$wcb_B),
+    Threads = nt,
+    Time_sec = m_wcb$elapsed_median_sec,
+    Peak_RAM_MB = m_wcb$peak_ram_mb,
+    stringsAsFactors = FALSE
+  )
+}
+rm(dat_goat); gc(FALSE)
+```
+
+## Benchmark 2: Wolf-Scale Cohort ($N = 88$, $C = 4$, Unclustered, $p = 26,674$, $q = 1$)
+
+```{r bench_wolf}
+dat_wolf <- sim_benchmark_cohort(
+  N = 88L, C = 4L, n_snp = 26674L, q = 1L, n_clusters = NULL, seed = params$seed + 1L
+)
+
+for (nt in t_grid) {
+  m_hc1 <- measure_run(function() run_idacco_scan_bench(dat_wolf, ortho_method = "fwl", cov_method = "hc1_cr1", threads = nt), n_reps = params$n_reps)
+  rows[[length(rows) + 1L]] <- data.frame(
+    Dataset = "Wolf-scale (N=88, p=26,674, q=1)",
+    Method  = "SVD-FWL (HC1) + IUT",
+    Threads = nt,
+    Time_sec = m_hc1$elapsed_median_sec,
+    Peak_RAM_MB = m_hc1$peak_ram_mb,
+    stringsAsFactors = FALSE
+  )
+
+  m_hc3 <- measure_run(function() run_idacco_scan_bench(dat_wolf, ortho_method = "fwl", cov_method = "hc3_cr3", threads = nt), n_reps = params$n_reps)
+  rows[[length(rows) + 1L]] <- data.frame(
+    Dataset = "Wolf-scale (N=88, p=26,674, q=1)",
+    Method  = "SVD-FWL (HC3) + IUT",
+    Threads = nt,
+    Time_sec = m_hc3$elapsed_median_sec,
+    Peak_RAM_MB = m_hc3$peak_ram_mb,
+    stringsAsFactors = FALSE
+  )
+}
+rm(dat_wolf); gc(FALSE)
+```
+
+## Benchmark 3: Large-Panel Scaling ($N = 2,000$, $C = 5$, 50 Clusters, $p = 100,000$, $q = 1$)
+
+```{r bench_100k}
+dat_100k <- sim_benchmark_cohort(
+  N = 2000L, C = 5L, n_snp = 100000L, q = 1L, n_clusters = 50L, seed = params$seed + 2L
+)
+nt_max <- max(t_grid)
+
+m_100k_fwl <- measure_run(function() run_idacco_scan_bench(dat_100k, ortho_method = "fwl", threads = nt_max), n_reps = 1L)
+rows[[length(rows) + 1L]] <- data.frame(
+  Dataset = "Large-scale (N=2,000, p=100,000, q=1)",
+  Method  = "SVD-FWL + Pairwise IUT",
+  Threads = nt_max,
+  Time_sec = m_100k_fwl$elapsed_median_sec,
+  Peak_RAM_MB = m_100k_fwl$peak_ram_mb,
+  stringsAsFactors = FALSE
+)
+
+m_100k_wcb <- measure_run(function() run_idacco_wcb_bench(dat_100k, B = params$wcb_B, threads = nt_max), n_reps = 1L)
+rows[[length(rows) + 1L]] <- data.frame(
+  Dataset = "Large-scale (N=2,000, p=100,000, q=1)",
+  Method  = sprintf("Streaming WCB-t (B=%d)", params$wcb_B),
+  Threads = nt_max,
+  Time_sec = m_100k_wcb$elapsed_median_sec,
+  Peak_RAM_MB = m_100k_wcb$peak_ram_mb,
+  stringsAsFactors = FALSE
+)
+rm(dat_100k); gc(FALSE)
+```
+
+## Export Summary Table
+
+```{r export_summary}
+bench_df <- do.call(rbind, rows)
+
+bench_df$Speedup <- NA_real_
+grp_key <- paste(bench_df$Dataset, bench_df$Method, sep = "||")
+for (g in unique(grp_key)) {
+  idx <- which(grp_key == g)
+  t1 <- bench_df$Time_sec[idx[bench_df$Threads[idx] == 1L]]
+  if (length(t1) == 1L && is.finite(t1) && t1 > 0) {
+    bench_df$Speedup[idx] <- t1 / bench_df$Time_sec[idx]
+  }
+}
+
+out_csv <- file.path(params$out_dir, "runtime_memory_summary.csv")
+out_rds <- file.path(params$out_dir, "runtime_memory_bundle.rds")
+utils::write.csv(bench_df, out_csv, row.names = FALSE)
+saveRDS(list(summary = bench_df, sys_info = sys_info), out_rds)
+
+knitr::kable(bench_df, digits = 2, caption = "Wall-clock runtime, thread speedup, and peak RAM across benchmark workloads.")
+```

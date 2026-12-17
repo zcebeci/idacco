@@ -1,0 +1,1203 @@
+---
+title: "03. Empirical Case Study 1: Global AdaptMap Goat 50K (N = 1,468) — idacco v1.0.0"
+author: "idacco Real-Data Analysis Pipeline"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+  word_document:
+    fig_width: 6.5
+    fig_height: 4.5
+    df_print: kable
+params:
+  bfile: "data/ADAPTmap_genotypeTOP_20160222_full"   # Path prefix (without .bed/.bim/.fam)
+  coord_csv: ""                                     # Optional CSV with columns: FID, LON, LAT, Clade
+  use_worldclim: true                               # Extract WorldClim v2.1 (BIO1, BIO4, BIO12) & Elevation
+  worldclim_dir: "data/worldclim_cache"
+  maf_min: 0.05
+  geno_max: 0.05
+  delta_equiv: 0.45
+  n_boot_equiv: 1000
+  n_resamp: 99
+  n_re_boot: 200
+  n_threads: 8
+  seed: 2026
+  B_wcb: 99
+  n_seeds_q1: 5
+  n_seeds_nuis: 3
+  out_dir: "outputs/03_empirical_goat"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.width  = 9.0,
+  fig.height = 5.5,
+  dpi        = 300
+)
+
+library(idacco)
+has_knitr  <- requireNamespace("knitr", quietly = TRUE)
+has_terra  <- requireNamespace("terra", quietly = TRUE)
+has_geodata <- requireNamespace("geodata", quietly = TRUE)
+
+N_THREADS <- as.integer(gsub("L$", "", as.character(params$n_threads)))
+BASE_SEED <- as.integer(gsub("L$", "", as.character(params$seed)))
+if (is.na(N_THREADS) || N_THREADS < 1L) N_THREADS <- 8L
+if (is.na(BASE_SEED)) BASE_SEED <- 2026L
+
+OUT_DIR <- params$out_dir
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(params$worldclim_dir, showWarnings = FALSE, recursive = TRUE)
+
+show_tbl <- function(df, caption = NULL, digits = 4) {
+  if (has_knitr) {
+    knitr::kable(df, digits = digits, caption = caption, row.names = FALSE)
+  } else {
+    print(df)
+  }
+}
+```
+
+# Dataset Acquisition & Preparation Notes
+
+This notebook applies **`idacco` v`r as.character(utils::packageVersion("idacco"))`** to the public-domain **AdaptMap CaprineSNP50** dataset (Colli *et al.* 2018; Stella *et al.* 2018; Bertolini *et al.* 2018):
+
+1. Download **`ADAPTmap_genotypeTOP_20160222_full.zip`** (45.6 MB, Public Domain) from Dryad: `https://doi.org/10.5061/dryad.v8g21pt`.
+2. Unzip it into `data/` so that `ADAPTmap_genotypeTOP_20160222_full.bed`, `.bim`, and `.fam` reside in `data/` (or update `params$bfile` accordingly).
+3. Install `terra` and `geodata` (`install.packages(c("terra", "geodata"))`) to automatically download WorldClim v2.1 bioclimatic rasters (`BIO1`, `BIO4`, `BIO12`) and global elevation for each breed's geographic coordinates.
+
+---
+
+# 1. Load PLINK Genotypes & Autosomal Quality Control
+
+```{r load_plink}
+# Locate PLINK prefix (supports direct path or nested unzipped folder)
+bfile_use <- params$bfile
+if (!file.exists(paste0(bfile_use, ".bed"))) {
+  bed_hits <- list.files(dirname(bfile_use), pattern = "\\.bed$", recursive = TRUE, full.names = TRUE)
+  if (length(bed_hits) > 0L) {
+    bfile_use <- sub("\\.bed$", "", bed_hits[1L])
+    message("Auto-detected PLINK prefix: ", bfile_use)
+  } else {
+    stop(
+      "PLINK .bed file not found at '", bfile_use, "'.\n",
+      "Please download ADAPTmap_genotypeTOP_20160222_full.zip from ",
+      "https://doi.org/10.5061/dryad.v8g21pt and extract it into 'data/'."
+    )
+  }
+}
+
+t0 <- proc.time()[["elapsed"]]
+plink_dat <- read_plink_bed(
+  bfile      = bfile_use,
+  maf_min    = as.numeric(params$maf_min),
+  geno_max   = as.numeric(params$geno_max),
+  scale_geno = TRUE,
+  keep_raw   = TRUE,
+  n_threads  = N_THREADS
+)
+cat(sprintf("Loaded PLINK dataset in %.2f sec: %d individuals x %d QC-passed SNPs.\n",
+            proc.time()[["elapsed"]] - t0, nrow(plink_dat$G), ncol(plink_dat$G)))
+
+fam <- plink_dat$fam
+bim <- plink_dat$bim
+G_sc  <- plink_dat$G
+G_raw <- plink_dat$G_raw
+
+# Keep mapped autosomes (Capra hircus ARS1 chromosomes 1..29) and enforce (CHR, BP) ordering
+chr_num <- suppressWarnings(as.integer(bim$CHR))
+keep_snp <- !is.na(chr_num) & chr_num >= 1L & chr_num <= 29L & !is.na(bim$BP) & bim$BP > 0
+bim <- bim[keep_snp, , drop = FALSE]
+bim$CHR <- as.integer(bim$CHR)
+G_sc  <- G_sc[, keep_snp, drop = FALSE]
+G_raw <- G_raw[, keep_snp, drop = FALSE]
+
+ord_snp <- order(bim$CHR, bim$BP)
+bim   <- bim[ord_snp, , drop = FALSE]
+G_sc  <- G_sc[, ord_snp, drop = FALSE]
+G_raw <- G_raw[, ord_snp, drop = FALSE]
+
+# Ensure unique IIDs (combine FID_IID if needed)
+if (anyDuplicated(fam$IID) > 0L) {
+  fam$IID <- paste0(fam$FID, "_", fam$IID)
+}
+rownames(G_sc) <- rownames(G_raw) <- fam$IID
+colnames(G_sc) <- colnames(G_raw) <- bim$SNP
+
+cat(sprintf("Autosomal SNPs retained (CHR 1-29): %d across %d breeds.\n",
+            ncol(G_sc), length(unique(fam$FID))))
+```
+
+---
+
+# 2. Breed Coordinates, Macro-Clade Assignment & WorldClim Extraction
+
+In AdaptMap, `.fam` column `FID` stores the breed code (e.g., `ALP_FR`, `SAA_FR`, `ANK`, `KIL`, `BOE_ZA`, `WAD`, `SEA`). Below we match breeds to geographic centroids and continental/genetic macro-clades (`Europe_Alpine`, `Europe_Med`, `WestAsia_Anatolia`, `Africa_East`, `Africa_West`, `Africa_South`). You can supply a custom full breed metadata table via `params$coord_csv` (`FID, LON, LAT, Clade`).
+
+```{r build_env_data}
+if (nzchar(params$coord_csv) && file.exists(params$coord_csv)) {
+  breed_meta <- utils::read.csv(params$coord_csv, stringsAsFactors = FALSE)
+  stopifnot(all(c("FID", "LON", "LAT", "Clade") %in% colnames(breed_meta)))
+} else {
+  # Curated geographic centroids and macro-clades for major AdaptMap breeds
+  # (Colli et al. 2018; Bertolini et al. 2018, Genetics Selection Evolution)
+  breed_meta <- data.frame(
+    FID = c(
+      # Europe - Alpine / Northern
+      "ALP_FR", "SAA_FR", "BIO", "ORO", "VAL", "VSS", "PTV", "FSS", "LNR_DK", "LNR_FI", "NRW",
+      # Europe - Mediterranean / Southern
+      "MLG", "MUG", "BEY", "MAL", "PYR", "RAS", "ARG", "GAR", "GGT", "CCG", "DIT",
+      # West Asia / Anatolia / Central Asia
+      "ANK", "KIL", "IRA", "THA", "TED", "PAH", "KAC", "DDP",
+      # East Africa & Egypt
+      "ABR", "GAL", "GUM", "KAR", "KEF", "MAA", "PRW", "SEA", "SEB", "SNJ", "WYG",
+      "BRK", "NBN_EG", "OSS", "SID",
+      # West & Southern Africa
+      "CAM", "PEU", "RSK", "SAH", "TAR", "WAD", "DZD", "LND", "MSH", "BOE_ZW", "ANG_ZA"
+    ),
+    LON = c(
+      # Europe - Alpine / Northern
+      5.7, 7.3, 10.4, 9.6, 7.3, 11.2, -0.3, -1.5, 9.5, 25.7, 8.5,
+      # Europe - Mediterranean / Southern
+      -4.4, -1.1, -5.8, 3.0, 0.5, 0.6, 14.0, 15.8, 13.6, 13.5, 13.7,
+      # West Asia / Anatolia / Central Asia
+      32.8, 35.3, 53.7, 69.8, 73.1, 73.5, 68.4, 71.5,
+      # East Africa & Egypt
+      38.9, 39.5, 35.5, 34.6, 36.2, 36.7, 37.7, 36.8, 34.4, 35.7, 37.5,
+      27.2, 32.9, 28.9, 31.2,
+      # West & Southern Africa
+      11.5, -14.5, 5.2, -2.0, 1.5, 3.9, 34.3, 32.6, 30.0, 29.8, 24.5
+    ),
+    LAT = c(
+      # Europe - Alpine / Northern
+      45.2, 46.5, 46.1, 46.0, 45.7, 46.8, 46.6, 48.1, 56.2, 62.2, 61.5,
+      # Europe - Mediterranean / Southern
+      36.7, 37.9, 43.3, 39.6, 42.9, 41.0, 37.5, 41.8, 37.3, 41.6, 42.6,
+      # West Asia / Anatolia / Central Asia
+      39.9, 37.0, 32.4, 24.8, 33.6, 33.9, 26.2, 30.2,
+      # East Africa & Egypt
+      13.3, 0.5, 11.2, 2.5, 7.3, -2.5, -4.0, -1.3, 1.4, -2.1, 5.8,
+      31.3, 24.1, 25.4, 27.2,
+      # West & Southern Africa
+      4.5, 14.5, 13.0, 14.5, 16.5, 7.4, -14.4, -25.9, -18.5, -19.5, -32.2
+    ),
+    Clade = c(
+      rep("Europe_NorthAlpine", 11L),
+      rep("Europe_Med",         11L),
+      rep("Asia_Anatolia",       8L),
+      rep("Africa_EastEgypt",   15L),
+      rep("Africa_WestSouth",   11L)
+    ),
+    stringsAsFactors = FALSE
+  )
+}
+
+# Match individuals in .fam to breed metadata
+idx_m <- match(fam$FID, breed_meta$FID)
+keep_ind <- !is.na(idx_m) & !grepl("^(CM_WAD|MZ_SEA|UG_SEA)", fam$IID)
+
+# Keep only breeds with >= 10 individuals and clades with >= 40 individuals
+fam_sub <- fam[keep_ind, , drop = FALSE]
+meta_sub <- breed_meta[idx_m[keep_ind], , drop = FALSE]
+
+breed_counts <- table(fam_sub$FID)
+valid_breeds <- names(breed_counts)[breed_counts >= 10L]
+keep_b <- fam_sub$FID %in% valid_breeds
+fam_sub  <- fam_sub[keep_b, , drop = FALSE]
+meta_sub <- meta_sub[keep_b, , drop = FALSE]
+
+clade_counts <- table(meta_sub$Clade)
+valid_clades <- names(clade_counts)[clade_counts >= 40L]
+keep_c <- meta_sub$Clade %in% valid_clades
+fam_sub  <- fam_sub[keep_c, , drop = FALSE]
+meta_sub <- meta_sub[keep_c, , drop = FALSE]
+
+# Subset genotype matrices to matched individuals
+row_idx <- match(fam_sub$IID, rownames(G_sc))
+G_sc_sub  <- G_sc[row_idx, , drop = FALSE]
+G_raw_sub <- G_raw[row_idx, , drop = FALSE]
+
+# Re-filter SNPs that became monomorphic after subsetting
+af_sub <- colMeans(G_raw_sub, na.rm = TRUE) / 2.0
+maf_sub <- pmin(af_sub, 1.0 - af_sub)
+poly_keep <- is.finite(maf_sub) & maf_sub >= as.numeric(params$maf_min)
+bim_sub   <- bim[poly_keep, , drop = FALSE]
+G_sc_sub  <- G_sc_sub[, poly_keep, drop = FALSE]
+G_raw_sub <- G_raw_sub[, poly_keep, drop = FALSE]
+
+cat(sprintf("Matched analysis cohort: %d individuals, %d breeds, %d macro-clades, %d SNPs.\n",
+            nrow(fam_sub), length(unique(fam_sub$FID)), length(unique(meta_sub$Clade)), ncol(G_sc_sub)))
+print(table(Clade = meta_sub$Clade))
+
+# Reuse existing AdaptMap_EnvironmentData.dat if already present in data/
+data_dir <- dirname(bfile_use)
+env_path <- file.path(data_dir, "AdaptMap_EnvironmentData_cleaned_n1468.dat")
+
+if (file.exists(env_path)) {
+  message("Found existing environmental file, loading directly: ", env_path)
+  env_df <- utils::read.table(env_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  env_df <- env_df[match(fam_sub$IID, env_df$IID), , drop = FALSE]
+  if (any(is.na(env_df$IID))) {
+    stop("Existing AdaptMap_EnvironmentData.dat does not match current fam_sub IIDs. Delete it to regenerate.")
+  }
+  show_tbl(head(env_df[!duplicated(env_df$Breed), ], 10L),
+           caption = "Loaded breed coordinates and environmental covariates from existing file.", digits = 2)
+} else {
+  # Extract WorldClim v2.1 bioclimatic variables (BIO1, BIO4, BIO12) & Elevation
+  unique_pts <- unique(meta_sub[, c("FID", "LON", "LAT")])
+
+  if (isTRUE(params$use_worldclim) && has_geodata && has_terra) {
+    bio_r  <- geodata::worldclim_global(var = "bio",  res = 10, path = params$worldclim_dir)
+    elev_r <- geodata::elevation_global(res = 10, path = params$worldclim_dir)
+
+    pts_v <- terra::vect(unique_pts[, c("LON", "LAT")], geom = c("LON", "LAT"), crs = "EPSG:4326")
+    bio_ex  <- terra::extract(bio_r[[c(1, 4, 12)]], pts_v)
+    elev_ex <- terra::extract(elev_r, pts_v)
+
+    unique_pts$BIO1_TempMean <- as.numeric(bio_ex[, 2L])
+    unique_pts$BIO4_TempSeas <- as.numeric(bio_ex[, 3L])
+    unique_pts$BIO12_Precip  <- as.numeric(bio_ex[, 4L])
+    unique_pts$Elevation     <- as.numeric(elev_ex[, 2L])
+
+    # Impute any coastal NA with column median
+    for (col in c("BIO1_TempMean", "BIO4_TempSeas", "BIO12_Precip", "Elevation")) {
+      bad <- !is.finite(unique_pts[[col]])
+      if (any(bad)) unique_pts[[col]][bad] <- stats::median(unique_pts[[col]], na.rm = TRUE)
+    }
+  } else {
+    message("WorldClim packages (terra/geodata) unavailable or disabled; using latitude/longitude climate proxies.")
+    unique_pts$BIO1_TempMean <- 30.0 - 0.55 * abs(unique_pts$LAT)
+    unique_pts$BIO4_TempSeas <- 150.0 + 18.0 * abs(unique_pts$LAT)
+    unique_pts$BIO12_Precip  <- 800.0 + 200.0 * cos(unique_pts$LAT * pi / 90)
+  }
+
+  pt_match <- match(fam_sub$FID, unique_pts$FID)
+  env_df <- data.frame(
+    IID           = fam_sub$IID,
+    LON           = meta_sub$LON,
+    LAT           = meta_sub$LAT,
+    Breed         = fam_sub$FID,
+    BIO1_TempMean = unique_pts$BIO1_TempMean[pt_match],
+    BIO4_TempSeas = unique_pts$BIO4_TempSeas[pt_match],
+    BIO12_Precip  = unique_pts$BIO12_Precip[pt_match],
+    stringsAsFactors = FALSE
+  )
+  if ("Elevation" %in% colnames(unique_pts)) {
+    env_df$Elevation <- unique_pts$Elevation[pt_match]
+  }
+
+  # Save aligned EnvironmentData.dat in the data folder (separate from analysis outputs)
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+  write.table(env_df, env_path, quote = FALSE, row.names = FALSE, sep = "\t")
+  show_tbl(head(unique_pts, 10L), caption = "Sample of breed coordinates and extracted environmental covariates.", digits = 2)
+}
+```
+
+---
+
+# 3. Stage 1: `idacco_prep()` with Disk Caching (LOCO PCA, dbMEMs, LD Pruning & Breed Clusters)
+
+We treat each **macro-geographical clade** (`Europe_NorthAlpine`, `Europe_Med`, `Asia_Anatolia`, `Africa_EastEgypt`, `Africa_WestSouth`) as the genetic `clades` factor and each **individual breed** (`Breed`) as the sampling `cluster_col` for cluster-robust `CR1_cluster` covariance estimation. Because LD pruning and 29-chromosome LOCO PCA on `r format(ncol(G_sc_sub), big.mark = ',')` SNPs takes ~2–3 hours, we cache `prep_goat` to `outputs/03_empirical_goat/prep_goat_cache.rds` so subsequent `v1.0.0` scans run in ~1–2 minutes.
+
+```{r stage1_prep}
+prep_cache_path <- file.path(OUT_DIR, "prep_goat_cache.rds")
+cache_ok <- FALSE
+if (file.exists(prep_cache_path)) {
+  prep_try <- readRDS(prep_cache_path)
+  cfg_try  <- attr(prep_try, "cache_params")
+  dims_ok  <- identical(dim(prep_try$G), dim(G_sc_sub))
+  parms_ok <- is.null(cfg_try) || (
+    isTRUE(all.equal(cfg_try$maf_min, as.numeric(params$maf_min))) &&
+    isTRUE(all.equal(cfg_try$geno_max, as.numeric(params$geno_max)))
+  )
+  if (dims_ok && parms_ok) {
+    message("Loading validated cached Stage 1 object from: ", prep_cache_path)
+    prep_goat <- prep_try
+    cache_ok <- TRUE
+  } else {
+    message("Cached prep_goat_cache.rds does not match current dimensions/QC params; regenerating.")
+  }
+}
+if (!cache_ok) {
+  t0 <- proc.time()[["elapsed"]]
+  prep_goat <- idacco_prep(
+    G           = G_sc_sub,
+    G_raw       = G_raw_sub,
+    fam         = fam_sub,
+    bim         = bim_sub,
+    env_df      = env_df,
+    coord_cols  = c("LON", "LAT"),
+    coord_type  = "lonlat",
+    cluster_col = "Breed",
+    clades      = meta_sub$Clade,
+    use_loco    = TRUE,
+    ld_prune    = TRUE,
+    r2_max      = 0.20,
+    n_pcs       = 5L,
+    n_threads   = N_THREADS
+  )
+  cat(sprintf("Stage 1 idacco_prep() completed in %.2f sec.\n", proc.time()[["elapsed"]] - t0))
+  attr(prep_goat, "cache_params") <- list(maf_min = as.numeric(params$maf_min), geno_max = as.numeric(params$geno_max))
+  saveRDS(prep_goat, prep_cache_path)
+}
+
+# Build Design 2 (Identifiable Primary Analysis) directly from cached prep_goat (0 sec overhead):
+# - 2 low-collinearity bioclimatic axes: BIO1_TempMean and BIO12_Precip (q = 2)
+# - 3 LOCO genetic PCs (no breed-centroid dbMEMs or kinship PCs that exhaust breed-level climate rank)
+# - Breed-level CR1_cluster covariance preserved
+prep_goat_id <- prep_goat
+keep_env2 <- intersect(c("BIO1_TempMean", "BIO12_Precip"), colnames(prep_goat$E))
+prep_goat_id$E             <- prep_goat$E[, keep_env2, drop = FALSE]
+prep_goat_id$env_center    <- prep_goat$env_center[keep_env2]
+prep_goat_id$env_scale     <- prep_goat$env_scale[keep_env2]
+prep_goat_id$demo_pcs      <- prep_goat$demo_pcs[, seq_len(min(3L, ncol(prep_goat$demo_pcs))), drop = FALSE]
+prep_goat_id$loco_pcs      <- lapply(prep_goat$loco_pcs, function(m) m[, seq_len(min(3L, ncol(m))), drop = FALSE])
+prep_goat_id$spatial_dbmem <- NULL
+prep_goat_id$kinship_pcs   <- NULL
+```
+
+---
+
+# 4. Stages 2–5: Empirical Non-Identifiability Check (Design 1) & Identifiable GEA Scan (Design 2)
+
+## Design 1: Over-Conditioned Breed-Level Climate Diagnostic (Empirical Theorem 1 Check)
+
+When all 4 WorldClim variables are conditioned simultaneously on 5 LOCO PCs + 6 breed-centroid dbMEMs + 6 kinship PCs (17 covariates across 7–14 breeds per clade), within-clade environmental variance collapses. Stage 3 explicitly flags this breakdown as `not_estimable` rather than returning spurious $p$-values.
+
+```{r design1_overconditioned}
+t0 <- proc.time()[["elapsed"]]
+res_overcond <- suppressWarnings(idacco_scan(
+  prep                = prep_goat,
+  ortho_method        = "fwl",
+  include_weak_clades = TRUE,
+  equiv_method        = "pairwise_iut",
+  delta_equiv         = as.numeric(params$delta_equiv),
+  n_boot_equiv        = 100L,
+  resampling          = "none",
+  n_resamp            = 0L,
+  n_re_boot           = 0L,
+  seed                = BASE_SEED,
+  n_threads           = N_THREADS
+))
+cat(sprintf("Design 1 (Over-conditioned) scan completed in %.2f sec (n_estimable_clades = %d).\n",
+            proc.time()[["elapsed"]] - t0, res_overcond$n_estimable_clades))
+show_tbl(res_overcond$identifiability[, intersect(
+           c("Clade", "N", "DOF", "Status", "N_Clusters", "Eff_Rank", "Lambda_Min", "Cond_Num",
+             "Overlap_BIO1_TempMean", "Overlap_BIO4_TempSeas", "Overlap_BIO12_Precip", "Overlap_Elevation"),
+           colnames(res_overcond$identifiability)
+         )],
+         caption = "Design 1 (Over-Conditioned): Empirical non-identifiability when breed-centroid dbMEMs + kinship PCs saturate breed-level climate.",
+         digits = 3)
+```
+
+## Design 2: Identifiable Primary Scan (`v1.0.0` SVD-FWL + Ellipsoid-Inclusion Pairwise IUT & KRR-DML)
+
+Using `prep_goat_id` (`BIO1_TempMean` + `BIO12_Precip`, 3 LOCO PCs, breed-level `CR1_cluster` covariance), we run `idacco` v1.0.0 with exact confidence-ellipsoid inclusion `pairwise_iut` ($q = 2$) and compare against cross-fitted `KRR-DML` ($\lambda = 2.5$).
+
+```{r stages2_5_scan}
+# A. Primary Scan: SVD-FWL + Exact Ellipsoid-Inclusion Pairwise IUT (q = 2)
+t0 <- proc.time()[["elapsed"]]
+res_fwl <- suppressWarnings(idacco_scan(
+  prep                = prep_goat_id,
+  ortho_method        = "fwl",
+  include_weak_clades = TRUE,
+  equiv_method        = "pairwise_iut",
+  delta_equiv         = as.numeric(params$delta_equiv),
+  n_boot_equiv        = as.integer(params$n_boot_equiv),
+  resampling          = "auto",
+  n_resamp            = as.integer(params$n_resamp),
+  n_re_boot           = as.integer(params$n_re_boot),
+  seed                = BASE_SEED,
+  n_threads           = N_THREADS
+))
+cat(sprintf("Design 2 SVD-FWL scan completed in %.2f sec (n_estimable_clades = %d, global_lambda = %.3f).\n",
+            proc.time()[["elapsed"]] - t0, res_fwl$n_estimable_clades, res_fwl$global_lambda))
+
+show_tbl(res_fwl$identifiability,
+         caption = "Design 2 (Identifiable): Stage 3 Clade-conditional environmental identifiability diagnostics (SVD-FWL).",
+         digits = 3)
+
+cat("\n6-Class Scientific Classification (Design 2 SVD-FWL + Ellipsoid Pairwise IUT):\n")
+all_cls <- c("clade_consistent_GEA", "association_equivalence_unresolved",
+             "heterogeneous_GEA", "single_clade_signal_candidate",
+             "insufficient_evidence", "not_estimable")
+print(table(factor(res_fwl$results$classification, levels = all_cls)))
+
+# Sensitivity: small-cluster t / F references with Hartung-Knapp-type scaling (7-14 breeds per clade)
+res_fwl_t <- suppressWarnings(idacco_scan(
+  prep                = prep_goat_id,
+  ortho_method        = "fwl",
+  include_weak_clades = TRUE,
+  equiv_method        = "pairwise_iut",
+  delta_equiv         = as.numeric(params$delta_equiv),
+  n_boot_equiv        = as.integer(params$n_boot_equiv),
+  small_sample_t      = TRUE,
+  seed                = BASE_SEED,
+  n_threads           = N_THREADS
+))
+cat("\n6-Class Classification with small_sample_t = TRUE (sensitivity analysis):\n")
+print(table(factor(res_fwl_t$results$classification, levels = all_cls)))
+
+# Sensitivity (v1.0.0): bias-reduced CR3 covariance + per-clade F(q, nu_c) single-clade reference
+res_fwl_cr3 <- suppressWarnings(idacco_scan(
+  prep                = prep_goat_id,
+  ortho_method        = "fwl",
+  include_weak_clades = TRUE,
+  equiv_method        = "pairwise_iut",
+  delta_equiv         = as.numeric(params$delta_equiv),
+  n_boot_equiv        = as.integer(params$n_boot_equiv),
+  cov_method          = "hc3_cr3",
+  clade_ref           = "f",
+  seed                = BASE_SEED,
+  n_threads           = N_THREADS
+))
+cat("\n6-Class Classification with cov_method = 'hc3_cr3' + clade_ref = 'f' (v1.0.0):\n")
+print(table(factor(res_fwl_cr3$results$classification, levels = all_cls)))
+
+# Quantitative PCA centroid distances across the 5 goat macro-clades (for Europe clade-merging transparency)
+pca_centroids <- stats::aggregate(prep_goat$demo_pcs[, 1:3, drop = FALSE],
+                                  by = list(Clade = prep_goat$clades), FUN = mean)
+pca_dist_mat <- as.matrix(stats::dist(pca_centroids[, -1L, drop = FALSE]))
+rownames(pca_dist_mat) <- colnames(pca_dist_mat) <- as.character(pca_centroids$Clade)
+show_tbl(cbind(Clade = rownames(pca_dist_mat), as.data.frame(round(pca_dist_mat, 3))),
+         caption = "Euclidean distances among macro-clade centroids in neutral PC1-PC3 space.")
+
+# B. Secondary Scan: Cross-fitted KRR-DML (lambda = 2.5, Pairwise IUT)
+t0 <- proc.time()[["elapsed"]]
+res_dml <- suppressWarnings(idacco_scan(
+  prep                = prep_goat_id,
+  ortho_method        = "dml_krr",
+  dml_lambda          = 2.5,
+  small_sample_dml    = TRUE,
+  include_weak_clades = TRUE,
+  equiv_method        = "pairwise_iut",
+  delta_equiv         = as.numeric(params$delta_equiv),
+  n_boot_equiv        = as.integer(params$n_boot_equiv),
+  resampling          = "none",
+  n_re_boot           = 0L,
+  seed                = BASE_SEED,
+  n_threads           = N_THREADS
+))
+cat(sprintf("Design 2 KRR-DML (lambda = 2.5) scan completed in %.2f sec (n_estimable_clades = %d, global_lambda = %.3f).\n",
+            proc.time()[["elapsed"]] - t0, res_dml$n_estimable_clades, res_dml$global_lambda))
+
+cat("\n6-Class Scientific Classification (Design 2 KRR-DML + Pairwise IUT):\n")
+print(table(factor(res_dml$results$classification, levels = all_cls)))
+```
+
+---
+
+## Design Feasibility (Minimum Detectable Effects and Equivalence Margins)
+
+Identifiability reports whether an effect can be estimated within a clade; feasibility reports how large it must be to be detected and whether the equivalence margin `delta_equiv` can ever be met. `idacco_feasibility()` samples SNPs from the Design 2 object and uses the robust empirical spread of clade-specific slopes as the effective standard error (units of the scan, i.e. standardized genotype per standardized environmental unit).
+
+```{r feasibility}
+feas <- tryCatch(
+  idacco_feasibility(prep = prep_goat_id, n_snp = 1000L, delta_equiv = as.numeric(params$delta_equiv),
+                     alpha = 0.05, power = 0.8, seed = BASE_SEED, n_threads = N_THREADS),
+  error = function(e) { message("Feasibility failed: ", conditionMessage(e)); NULL }
+)
+if (!is.null(feas)) show_tbl(feas$clade, caption = "Per-clade overlap, SE inflation, empirical-null SE and minimum detectable effect (MDE).", digits = 3)
+if (!is.null(feas)) show_tbl(feas$pooled, caption = "Pooled (random-effects mean) minimum detectable effect per environmental variable.", digits = 3)
+if (!is.null(feas)) show_tbl(feas$pairs, caption = "Smallest equivalence margin establishable at 80% power for each clade pair.", digits = 3)
+if (!is.null(feas)) {
+  cat(sprintf("delta_equiv = %.2f is feasible for %d of %d clade pairs (median minimum margin %.2f).\n",
+              feas$summary$delta_equiv, feas$summary$n_pairs_feasible, feas$summary$n_pairs, feas$summary$median_delta_min))
+}
+```
+
+---
+
+# 5. Stage 6: Demographic Sensitivity & Leakage-Free Artificial-Selection Prioritization
+
+We evaluate sensitivity across `pca_fwl` and `pca_dbmem_dml` on `prep_goat_id` and compute **leakage-free** `art_score` (`use_qtl = FALSE`, `qtl_regions = NULL`, using only `eld_score` and `fis_win`). Canonical ARS1 goat production / coat-color sweep windows (*CSN1S1/CSN2/CSN3* casein cluster & *KIT* on CHR 6, *ASIP* on CHR 13, *DGAT1* on CHR 14, *MC1R* on CHR 18) are attached strictly as an **external biological validation** annotation (`External_ARS1_QTL`) without entering `art_score`.
+
+```{r stage6_sensitivity_prioritize}
+sens_goat <- suppressWarnings(idacco_sensitivity(
+  prep       = prep_goat_id,
+  models     = c("pca_fwl", "pca_dbmem_dml"),
+  dml_lambda = 2.5,
+  n_threads  = N_THREADS
+))
+
+# Leakage-free prioritization (NO QTL overlap used in art_score!)
+prio_goat <- idacco_prioritize(
+  scan_res    = res_fwl,
+  prep        = prep_goat_id,
+  sens_res    = sens_goat,
+  qtl_regions = NULL,
+  window_bp   = 500000,
+  n_threads   = N_THREADS
+)
+
+# External biological annotation against canonical Capra hircus ARS1 production / coat-color QTL windows
+qtl_ars1 <- data.frame(
+  Gene  = c("KIT",     "CSN_cluster", "ASIP",    "DGAT1",   "MC1R"),
+  CHR   = c(6L,        6L,            13L,       14L,       18L),
+  START = c(69000000L, 85000000L,     62000000L, 80000000L, 15000000L),
+  END   = c(72000000L, 87000000L,     64500000L, 82500000L, 17500000L),
+  stringsAsFactors = FALSE
+)
+ext_qtl_label <- rep("None", nrow(prio_goat))
+for (qi in seq_len(nrow(qtl_ars1))) {
+  hit_q <- (prio_goat$CHR == qtl_ars1$CHR[qi]) &
+           (prio_goat$BP  >= qtl_ars1$START[qi]) &
+           (prio_goat$BP  <= qtl_ars1$END[qi])
+  ext_qtl_label[hit_q] <- qtl_ars1$Gene[qi]
+}
+prio_goat$External_ARS1_QTL <- ext_qtl_label
+
+cat(sprintf("External QTL validation (leakage-free art_score): mean in canonical ARS1 QTLs = %.4f vs outside = %.4f\n",
+            mean(prio_goat$art_score[ext_qtl_label != "None"], na.rm = TRUE),
+            mean(prio_goat$art_score[ext_qtl_label == "None"], na.rm = TRUE)))
+
+# Top 20 prioritized climate-adaptation candidates
+top_hits <- prio_goat[order(prio_goat$p_re), ]
+top_cols <- intersect(
+  c("CHR", "SNP", "BP", "p_re", "q_assoc", "delta_hat", "ucb_delta",
+    "p_equiv_maxnorm", "p_equiv_iut", "q_equiv_iut", "classification",
+    "R_sensitivity", "art_score", "External_ARS1_QTL"),
+  colnames(top_hits)
+)
+show_tbl(head(top_hits[, top_cols, drop = FALSE], 20L),
+         caption = "Top 20 prioritized AdaptMap Goat 50K loci (Design 2 SVD-FWL + Ellipsoid Pairwise IUT).",
+         digits = 4)
+```
+
+---
+
+# 6. Diagnostic Figures & Export
+
+```{r diagnostic_plots, fig.height=7.2}
+safe_draw <- function(expr, label = "diagnostic plot") {
+  ok <- tryCatch({
+    eval.parent(substitute(expr))
+    TRUE
+  }, error = function(e) {
+    message("Skipping ", label, ": ", conditionMessage(e))
+    graphics::plot.new()
+    graphics::text(0.5, 0.5, paste0(label, "\n(no finite values in current scan)"), cex = 0.9)
+    FALSE
+  })
+  invisible(ok)
+}
+
+par(mfrow = c(2, 2))
+p_col_use <- if (any(is.finite(res_fwl$results$p_re))) {
+  "p_re"
+} else if (any(is.finite(res_fwl$results$p_re_param_boot))) {
+  "p_re_param_boot"
+} else if (any(is.finite(res_fwl$results$p_global_emp))) {
+  "p_global_emp"
+} else {
+  NULL
+}
+
+if (!is.null(p_col_use)) {
+  safe_draw(
+    plot_idacco_manhattan(res_fwl, p_col = p_col_use,
+                          main = paste0("AdaptMap Goat 50K (", p_col_use, ")")),
+    "Manhattan plot"
+  )
+} else {
+  message("No finite p_re / p_re_param_boot / p_global_emp values; inspect identifiability table.")
+  graphics::plot.new()
+  graphics::text(0.5, 0.5, "No valid p-values\n(check clade identifiability)", cex = 0.9)
+}
+
+safe_draw(plot_identifiability_diag(res_fwl), "Identifiability diagnostics")
+safe_draw(plot_equivalence_ucb(res_fwl), "Equivalence UCB plot")
+safe_draw(plot_demographic_sensitivity(sens_goat), "Demographic sensitivity plot")
+```
+
+## Semi-Synthetic Positive Control (Spike-In on the Real Design)
+
+Because no environment-associated locus in the AdaptMap data is established independently of the GEA scan itself, we add a semi-synthetic positive control. A random set of real SNP columns is replaced by `b * z(BIO1) + sqrt(1 - b^2) * z(real genotype)`, which keeps the real genotype structure and the real breed-level environmental design while adding a known, clade-consistent environmental effect of standardized size `b`. We then re-run the Design 2 scan on these loci plus a random background sample of real SNPs, and report how often the spiked loci are detected and how they are classified. This is a power check on the real design, not a validation against known adaptation loci.
+
+```{r positive_control_spikein}
+spike_tbl <- tryCatch({
+  set.seed(BASE_SEED + 17L)
+  n_spike  <- 150L
+  n_bg     <- 2000L
+  p_all    <- ncol(prep_goat_id$G)
+  idx_sp   <- sample.int(p_all, n_spike)
+  idx_bg   <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel      <- c(idx_sp, idx_bg)
+  is_spike <- c(rep(TRUE, length(idx_sp)), rep(FALSE, length(idx_bg)))
+  e1       <- as.numeric(scale(prep_goat_id$E[, 1L]))
+  rows <- list()
+  for (b_eff in c(0.10, 0.20, 0.30)) {
+    pg <- prep_goat_id
+    Gs <- prep_goat_id$G[, sel, drop = FALSE]
+    for (k in seq_along(idx_sp)) {
+      Gs[, k] <- as.numeric(scale(b_eff * e1 + sqrt(1 - b_eff^2) * as.numeric(scale(Gs[, k]))))
+    }
+    pg$G <- Gs
+    if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+    pg$bim <- prep_goat_id$bim[sel, , drop = FALSE]
+    fit <- suppressWarnings(idacco_scan(
+      prep = pg, ortho_method = "fwl", include_weak_clades = TRUE,
+      equiv_method = "pairwise_iut", delta_equiv = as.numeric(params$delta_equiv),
+      n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+      seed = BASE_SEED, n_threads = N_THREADS
+    ))
+    r  <- fit$results
+    cl <- r$classification
+    rows[[length(rows) + 1L]] <- data.frame(
+      Effect_b          = b_eff,
+      N_Spiked          = sum(is_spike),
+      N_Background      = sum(!is_spike),
+      Detect_q05        = mean(r$q_assoc[is_spike] < 0.05, na.rm = TRUE),
+      Background_q05    = mean(r$q_assoc[!is_spike] < 0.05, na.rm = TRUE),
+      Spiked_Consistent = mean(cl[is_spike] == "clade_consistent_GEA", na.rm = TRUE),
+      Spiked_Unresolved = mean(cl[is_spike] == "association_equivalence_unresolved", na.rm = TRUE),
+      Spiked_Heterog    = mean(cl[is_spike] == "heterogeneous_GEA", na.rm = TRUE),
+      Spiked_SingleClade= mean(cl[is_spike] == "single_clade_signal_candidate", na.rm = TRUE),
+      Spiked_NotEst     = mean(cl[is_spike] == "not_estimable", na.rm = TRUE),
+      stringsAsFactors  = FALSE
+    )
+  }
+  do.call(rbind, rows)
+}, error = function(e) {
+  message("Spike-in positive control failed: ", conditionMessage(e))
+  NULL
+})
+if (!is.null(spike_tbl)) show_tbl(spike_tbl, caption = "Semi-synthetic positive control: detection and classification of spiked loci.", digits = 3)
+```
+
+### Strong-signal spike-in and feasible equivalence margin
+
+The design-feasibility report shows that the smallest per-clade minimum detectable effect is about as large as the largest spiked effect above and that the pre-specified margin is not establishable for any clade pair. We therefore repeat the control with stronger clade-consistent effects on fewer loci, and with a margin large enough to be feasible (`delta_big`), to check whether the classification can assign `clade_consistent_GEA` once the design permits it. This is a diagnostic of the design, not a recommended analysis margin.
+
+```{r positive_control_strong}
+spike_strong <- tryCatch({
+  set.seed(BASE_SEED + 29L)
+  n_spike <- 50L
+  n_bg    <- 1000L
+  delta_big <- if (exists("feas") && !is.null(feas)) max(3, ceiling(2 * as.numeric(feas$summary$median_delta_min))) else 5
+  p_all   <- ncol(prep_goat_id$G)
+  idx_sp  <- sample.int(p_all, n_spike)
+  idx_bg  <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel     <- c(idx_sp, idx_bg)
+  is_spike <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  e1      <- as.numeric(scale(prep_goat_id$E[, 1L]))
+  rows <- list()
+  for (b_eff in c(0.4, 0.6, 0.8)) {
+    pg <- prep_goat_id
+    Gs <- prep_goat_id$G[, sel, drop = FALSE]
+    for (k in seq_len(n_spike)) {
+      Gs[, k] <- as.numeric(scale(b_eff * e1 + sqrt(1 - b_eff^2) * as.numeric(scale(Gs[, k]))))
+    }
+    pg$G <- Gs
+    if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+    pg$bim <- prep_goat_id$bim[sel, , drop = FALSE]
+    for (dl in c(as.numeric(params$delta_equiv), delta_big)) {
+      fit <- suppressWarnings(idacco_scan(
+        prep = pg, ortho_method = "fwl", include_weak_clades = TRUE,
+        equiv_method = "pairwise_iut", delta_equiv = dl,
+        n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+        seed = BASE_SEED, n_threads = N_THREADS
+      ))
+      r  <- fit$results
+      cl <- r$classification
+      rows[[length(rows) + 1L]] <- data.frame(
+        Effect_b = b_eff, Delta_Equiv = dl,
+        N_Spiked = n_spike, N_Background = length(idx_bg),
+        Detect_q05 = mean(r$q_assoc[is_spike] < 0.05, na.rm = TRUE),
+        Background_q05 = mean(r$q_assoc[!is_spike] < 0.05, na.rm = TRUE),
+        Spiked_Consistent = mean(cl[is_spike] == "clade_consistent_GEA", na.rm = TRUE),
+        Background_Consistent = mean(cl[!is_spike] == "clade_consistent_GEA", na.rm = TRUE),
+        Spiked_Unresolved = mean(cl[is_spike] == "association_equivalence_unresolved", na.rm = TRUE),
+        Spiked_Heterog = mean(cl[is_spike] == "heterogeneous_GEA", na.rm = TRUE),
+        Spiked_SingleClade = mean(cl[is_spike] == "single_clade_signal_candidate", na.rm = TRUE),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  do.call(rbind, rows)
+}, error = function(e) {
+  message("Strong spike-in failed: ", conditionMessage(e))
+  NULL
+})
+if (!is.null(spike_strong)) show_tbl(spike_strong, caption = "Strong-signal positive control with the pre-specified and a feasible equivalence margin.", digits = 3)
+```
+
+### Why are consistent spikes labelled heterogeneous? A 2 x 2 control
+
+The strong spikes above are constant in the raw environmental variable but were still mostly labelled `heterogeneous_GEA`. Two explanations are possible. (A) The spiked effect is not constant in the clade-specific scale of the scan, because the retained environmental variance and the residual genotype variance differ among clades. (B) With 7 to 14 breed clusters per clade, the heterogeneity test is oversensitive. We cross the two: factor A is the scale on which the effect is added (A1, as above; A2, calibrated so that the median clade-specific slope of the spiked loci is equal across clades, in the scale returned by the scan), and factor B is the inference (B1, default; B2, `small_sample_t = TRUE`). If the A2 arm removes the heterogeneous labels, explanation (A) holds; if the B2 arm does, explanation (B) holds. Background loci in each arm show whether the heterogeneity test stays calibrated.
+
+```{r spike_2x2}
+spike_2x2 <- tryCatch({
+  set.seed(BASE_SEED + 41L)
+  b_eff     <- 0.6
+  n_spike   <- 50L
+  n_bg      <- 1000L
+  delta_big <- if (exists("feas") && !is.null(feas)) max(3, ceiling(2 * as.numeric(feas$summary$median_delta_min))) else 5
+  p_all     <- ncol(prep_goat_id$G)
+  idx_sp    <- sample.int(p_all, n_spike)
+  idx_bg    <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel       <- c(idx_sp, idx_bg)
+  is_spike  <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  cl_f      <- droplevels(as.factor(prep_goat_id$clades))
+  cl_idx    <- lapply(levels(cl_f), function(l) which(cl_f == l))
+  names(cl_idx) <- levels(cl_f)
+  e1        <- as.numeric(scale(prep_goat_id$E[, 1L]))
+  zs        <- function(x) { s <- stats::sd(x); if (!is.finite(s) || s < 1e-12) x - mean(x) else (x - mean(x)) / s }
+
+  make_prep <- function(b_vec = NULL) {   # b_vec NULL: A1 (global scale); else per-clade b (A2)
+    pg <- prep_goat_id
+    Gs <- prep_goat_id$G[, sel, drop = FALSE]
+    for (k in seq_len(n_spike)) {
+      g0 <- as.numeric(scale(Gs[, k]))
+      if (is.null(b_vec)) {
+        Gs[, k] <- as.numeric(scale(b_eff * e1 + sqrt(1 - b_eff^2) * g0))
+      } else {
+        gk <- numeric(length(g0))
+        for (cc in names(cl_idx)) {
+          ii <- cl_idx[[cc]]; bc <- b_vec[[cc]]
+          gk[ii] <- bc * zs(e1[ii]) + sqrt(1 - bc^2) * zs(g0[ii])
+        }
+        Gs[, k] <- gk
+      }
+    }
+    pg$G <- Gs
+    if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+    pg$bim <- prep_goat_id$bim[sel, , drop = FALSE]
+    pg
+  }
+  run_scan <- function(pg, small, dl) suppressWarnings(idacco_scan(
+    prep = pg, ortho_method = "fwl", include_weak_clades = TRUE,
+    equiv_method = "pairwise_iut", delta_equiv = dl,
+    n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+    small_sample_t = small, seed = BASE_SEED, n_threads = N_THREADS))
+  clade_med <- function(fit) {            # median clade slope of spiked loci, environment 1
+    vapply(seq_along(cl_idx), function(i) {
+      bm <- fit$clade_betas[[i]]
+      if (is.null(bm)) NA_real_ else stats::median(bm[1L, which(is_spike)], na.rm = TRUE)
+    }, numeric(1))
+  }
+  # A2 calibration: iterate per-clade b so the median clade slope is equal across clades
+  b_vec <- stats::setNames(rep(b_eff, length(cl_idx)), names(cl_idx))
+  calib <- NULL
+  for (it in 1:3) {
+    fit0 <- run_scan(make_prep(b_vec), FALSE, delta_big)
+    m <- clade_med(fit0); names(m) <- names(cl_idx)
+    calib <- rbind(calib, data.frame(Iter = it, Clade = names(m), b_used = as.numeric(b_vec), Median_slope = as.numeric(m)))
+    tgt <- stats::median(m, na.rm = TRUE)
+    ok  <- is.finite(m) & m > 1e-6
+    b_vec[ok] <- pmin(0.95, pmax(0.02, b_vec[ok] * tgt / m[ok]))
+  }
+  arms <- list(
+    A1B1 = list(b = NULL,  small = FALSE), A1B2 = list(b = NULL,  small = TRUE),
+    A2B1 = list(b = b_vec, small = FALSE), A2B2 = list(b = b_vec, small = TRUE)
+  )
+  rows <- list()
+  for (nm in names(arms)) {
+    pg  <- make_prep(arms[[nm]]$b)
+    fit <- run_scan(pg, arms[[nm]]$small, delta_big)
+    r <- fit$results; cl <- r$classification
+    ms <- clade_med(fit)
+    rows[[nm]] <- data.frame(
+      Arm = nm, Effect_b = b_eff, Delta_Equiv = delta_big,
+      Detect_q05 = mean(r$q_assoc[is_spike] < 0.05, na.rm = TRUE),
+      Background_q05 = mean(r$q_assoc[!is_spike] < 0.05, na.rm = TRUE),
+      Spiked_Consistent = mean(cl[is_spike] == "clade_consistent_GEA", na.rm = TRUE),
+      Spiked_Unresolved = mean(cl[is_spike] == "association_equivalence_unresolved", na.rm = TRUE),
+      Spiked_Heterog = mean(cl[is_spike] == "heterogeneous_GEA", na.rm = TRUE),
+      Background_Heterog = mean(cl[!is_spike] == "heterogeneous_GEA", na.rm = TRUE),
+      Spiked_p_het05 = mean(r$p_het[is_spike] < 0.05, na.rm = TRUE),
+      Background_p_het05 = mean(r$p_het[!is_spike] < 0.05, na.rm = TRUE),
+      Slope_CV = stats::sd(ms, na.rm = TRUE) / abs(mean(ms, na.rm = TRUE)),
+      stringsAsFactors = FALSE)
+  }
+  list(arms = do.call(rbind, rows), calibration = calib)
+}, error = function(e) {
+  message("2 x 2 control failed: ", conditionMessage(e))
+  NULL
+})
+if (!is.null(spike_2x2)) show_tbl(spike_2x2$arms, caption = "2 x 2 control: effect scale (A1 raw, A2 calibrated) by inference (B1 default, B2 small_sample_t).", digits = 3)
+if (!is.null(spike_2x2)) show_tbl(spike_2x2$calibration, caption = "Calibration of the per-clade spiked effect (A2): median clade-specific slope of spiked loci by iteration.", digits = 3)
+```
+
+---
+
+
+---
+
+# 7. Follow-Up Heterogeneity Controls & Streaming C++17 WCB-t Controls (Tables 11–12 & S10–S14)
+
+## 7A. Heterogeneity Reference, $q = 1$ Four-Arm, and Multi-Signal Controls (Tables 11, S10, S11)
+
+```{r sec7a_followup_controls}
+make_goat_id <- function(env_names) {
+  pg <- prep_goat
+  keep <- intersect(env_names, colnames(prep_goat$E))
+  pg$E          <- prep_goat$E[, keep, drop = FALSE]
+  pg$env_center <- prep_goat$env_center[keep]
+  pg$env_scale  <- prep_goat$env_scale[keep]
+  pg$demo_pcs   <- prep_goat$demo_pcs[, seq_len(min(3L, ncol(prep_goat$demo_pcs))), drop = FALSE]
+  pg$loco_pcs   <- lapply(prep_goat$loco_pcs, function(m) m[, seq_len(min(3L, ncol(m))), drop = FALSE])
+  pg$spatial_dbmem <- NULL
+  pg$kinship_pcs   <- NULL
+  pg
+}
+
+DELTA_BIG <- if (exists("feas") && !is.null(feas) && is.finite(feas$summary$median_delta_min)) {
+  max(3, ceiling(2 * as.numeric(feas$summary$median_delta_min)))
+} else 5
+
+run_spike_fu <- function(env_names, spike_env, n_spike, b_eff, delta, small = FALSE,
+                         het_method = "chisq", n_bg = 1000L, seed = BASE_SEED) {
+  pg0 <- make_goat_id(env_names); set.seed(seed)
+  p_all <- ncol(pg0$G); idx_sp <- sample.int(p_all, n_spike)
+  idx_bg <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel <- c(idx_sp, idx_bg); is_sp <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  Es <- apply(pg0$E, 2, function(x) as.numeric(scale(x))); se <- rep_len(spike_env, n_spike)
+  Gs <- pg0$G[, sel, drop = FALSE]
+  for (k in seq_len(n_spike)) {
+    g0 <- as.numeric(scale(Gs[, k])); e <- Es[, se[k]]
+    Gs[, k] <- as.numeric(scale(b_eff * e + sqrt(1 - b_eff^2) * g0))
+  }
+  pg <- pg0; pg$G <- Gs
+  if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+  pg$bim <- pg0$bim[sel, , drop = FALSE]
+  fit <- suppressWarnings(idacco_scan(
+    prep = pg, ortho_method = "fwl", include_weak_clades = TRUE, equiv_method = "pairwise_iut",
+    delta_equiv = delta, n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+    small_sample_t = small, het_method = het_method, seed = seed, n_threads = N_THREADS
+  ))
+  r <- fit$results; cl <- r$classification
+  data.frame(
+    q = length(env_names), n_spike = n_spike, b = b_eff, het_method = het_method, small_sample_t = small,
+    Detect_q05 = mean(r$q_assoc[is_sp] < 0.05, na.rm = TRUE),
+    Background_q05 = mean(r$q_assoc[!is_sp] < 0.05, na.rm = TRUE),
+    Spiked_Consistent = mean(cl[is_sp] == "clade_consistent_GEA", na.rm = TRUE),
+    Spiked_Heterog = mean(cl[is_sp] == "heterogeneous_GEA", na.rm = TRUE),
+    Background_Heterog = mean(cl[!is_sp] == "heterogeneous_GEA", na.rm = TRUE),
+    Spiked_p_het05 = mean(r$p_het[is_sp] < 0.05, na.rm = TRUE),
+    Background_p_het05 = mean(r$p_het[!is_sp] < 0.05, na.rm = TRUE),
+    het_lambda = if (is.null(r$het_lambda)) NA_real_ else r$het_lambda[1L],
+    stringsAsFactors = FALSE
+  )
+}
+
+envs2 <- c("BIO1_TempMean", "BIO12_Precip")
+het_tab <- tryCatch(do.call(rbind, lapply(c("chisq", "gc", "f"), function(m)
+  run_spike_fu(envs2, spike_env = 1L, n_spike = 50L, b_eff = 0.6, delta = DELTA_BIG, het_method = m))),
+  error = function(e) { message("het_tab error: ", conditionMessage(e)); NULL })
+
+q1_tab <- tryCatch(do.call(rbind, lapply(list(c(FALSE, "chisq"), c(TRUE, "chisq"), c(FALSE, "gc"), c(TRUE, "gc")), function(a)
+  run_spike_fu("BIO1_TempMean", spike_env = 1L, n_spike = 50L, b_eff = 0.6, delta = DELTA_BIG,
+               small = as.logical(a[1]), het_method = a[2]))),
+  error = function(e) { message("q1_tab error: ", conditionMessage(e)); NULL })
+
+grid_mu <- expand.grid(n_spike = c(50L, 200L), b = c(0.4, 0.6, 0.8))
+multi_tab <- tryCatch(do.call(rbind, lapply(seq_len(nrow(grid_mu)), function(i)
+  run_spike_fu(envs2, spike_env = c(1L, 2L), n_spike = grid_mu$n_spike[i], b_eff = grid_mu$b[i], delta = DELTA_BIG))),
+  error = function(e) { message("multi_tab error: ", conditionMessage(e)); NULL })
+
+if (!is.null(het_tab))   show_tbl(het_tab,   "Table 11: Heterogeneity reference comparison (q = 2).", digits = 3)
+if (!is.null(q1_tab))    show_tbl(q1_tab,    "Table S10: Single-environment (q = 1) four-arm control.", digits = 3)
+if (!is.null(multi_tab)) show_tbl(multi_tab, "Table S11: Multi-signal spike-in (alternating environments).", digits = 3)
+```
+
+## 7B. Streaming C++17 WCB-t Reference Comparison & $q = 2$ Causal Control (Tables S12, S14)
+
+```{r sec7b_wcb_controls}
+B_WCB <- as.integer(params$B_wcb)
+
+run_wcb_ref_arms <- function(env_names, spike_env, n_spike = 50L, b_eff = 0.6, n_bg = 1000L, seed = BASE_SEED) {
+  pg0 <- make_goat_id(env_names); set.seed(seed)
+  p_all <- ncol(pg0$G); idx_sp <- sample.int(p_all, n_spike)
+  idx_bg <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel <- c(idx_sp, idx_bg); is_sp <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  Es <- apply(pg0$E, 2, function(x) as.numeric(scale(x))); se <- rep_len(spike_env, n_spike)
+  Gs <- pg0$G[, sel, drop = FALSE]
+  for (k in seq_len(n_spike)) { g0 <- as.numeric(scale(Gs[, k])); e <- Es[, se[k]]
+    Gs[, k] <- as.numeric(scale(b_eff * e + sqrt(1 - b_eff^2) * g0)) }
+  pg <- pg0; pg$G <- Gs
+  if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+  pg$bim <- pg0$bim[sel, , drop = FALSE]
+
+  w <- suppressWarnings(idacco_wcb_scan(
+    pg, B = B_WCB, method = "pooled", pool_method = "design", cov_method = "cr3",
+    exact_reproj = TRUE, calibrate = "trimmed_gc", seed = seed, n_threads = N_THREADS, verbose = FALSE
+  ))
+  sc_chi <- suppressWarnings(idacco_scan(
+    prep = pg, ortho_method = "fwl", include_weak_clades = TRUE, equiv_method = "pairwise_iut",
+    delta_equiv = DELTA_BIG, n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+    het_method = "chisq", seed = seed, n_threads = N_THREADS
+  ))$results
+  sc <- suppressWarnings(idacco_scan(
+    prep = pg, ortho_method = "fwl", include_weak_clades = TRUE, equiv_method = "pairwise_iut",
+    delta_equiv = DELTA_BIG, n_boot_equiv = 100L, resampling = "none", n_resamp = 0L, n_re_boot = 0L,
+    het_method = "gc", seed = seed, n_threads = N_THREADS
+  ))$results
+  q_fe_raw <- stats::p.adjust(w$p_fe_wcb_pooled, "BH")
+  q_fe_cal <- stats::p.adjust(w$p_fe_wcb_gc, "BH")
+  mk <- function(label, q_fe_use, p_het_use) data.frame(
+    q = length(env_names), reference = label,
+    Detect_FE_q05 = mean(q_fe_use[is_sp] < 0.05),
+    Background_FE_q05 = mean(q_fe_use[!is_sp] < 0.05),
+    Spiked_p_het05 = mean(p_het_use[is_sp] < 0.05),
+    Background_p_het05 = mean(p_het_use[!is_sp] < 0.05),
+    Spiked_consistent = mean(q_fe_use[is_sp] < 0.05 & p_het_use[is_sp] >= 0.05),
+    stringsAsFactors = FALSE
+  )
+  rbind(
+    mk("CR1 chi-square",          q_fe_raw, sc_chi$p_het),
+    mk("gc (idacco_scan)",        q_fe_raw, sc$p_het),
+    mk("WCB pooled (design+CR3)", q_fe_raw, w$p_het_wcb_pooled),
+    mk("WCB trimmed_gc",          q_fe_cal, w$p_het_wcb_gc)
+  )
+}
+
+wcb_tab2 <- tryCatch(run_wcb_ref_arms(envs2, spike_env = 1L), error = function(e) NULL)
+wcb_tab1 <- tryCatch(run_wcb_ref_arms("BIO1_TempMean", spike_env = 1L), error = function(e) NULL)
+if (!is.null(wcb_tab2)) show_tbl(wcb_tab2, "Table S14 (q = 2): Streaming C++17 WCB-t vs. CR1 and GC heterogeneity references.", digits = 3)
+if (!is.null(wcb_tab1)) show_tbl(wcb_tab1, "Table S14 (q = 1): Streaming C++17 WCB-t vs. CR1 and GC heterogeneity references.", digits = 3)
+
+# Multi-seed q = 1 (BIO1, BIO12) with v1.0.0 streaming WCB + trimmed_gc
+N_SEEDS_Q1 <- as.integer(params$n_seeds_q1)
+run_q1_seed <- function(env, seed_val, n_spike = 50L, b_eff = 0.6, n_bg = 1000L) {
+  pg0 <- make_goat_id(env); set.seed(seed_val)
+  p_all <- ncol(pg0$G); idx_sp <- sample.int(p_all, n_spike)
+  idx_bg <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel <- c(idx_sp, idx_bg); is_sp <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  e <- as.numeric(scale(pg0$E[, 1L])); Gs <- pg0$G[, sel, drop = FALSE]
+  for (k in seq_len(n_spike)) { g0 <- as.numeric(scale(Gs[, k])); Gs[, k] <- as.numeric(scale(b_eff * e + sqrt(1 - b_eff^2) * g0)) }
+  pg <- pg0; pg$G <- Gs
+  if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+  pg$bim <- pg0$bim[sel, , drop = FALSE]
+  w <- suppressWarnings(idacco_wcb_scan(
+    pg, B = B_WCB, method = "pooled", pool_method = "design", cov_method = "cr3",
+    exact_reproj = TRUE, calibrate = "trimmed_gc", seed = seed_val, n_threads = N_THREADS, verbose = FALSE
+  ))
+  q_raw <- stats::p.adjust(w$p_fe_wcb_pooled, "BH")
+  q_gc  <- stats::p.adjust(w$p_fe_wcb_gc, "BH")
+  data.frame(
+    environment = env, seed = seed_val,
+    FE_bg_p05_raw = mean(w$p_fe_wcb_pooled[!is_sp] < .05),
+    FE_bg_p05_gc  = mean(w$p_fe_wcb_gc[!is_sp] < .05),
+    FE_detect_BH_raw = mean(q_raw[is_sp] < .05),
+    FE_detect_BH_gc  = mean(q_gc[is_sp] < .05),
+    FE_bg_BH_raw     = mean(q_raw[!is_sp] < .05),
+    FE_bg_BH_gc      = mean(q_gc[!is_sp] < .05),
+    Het_bg_wcb_gc    = mean(w$p_het_wcb_gc[!is_sp] < .05),
+    Single_bg_wcb_gc = mean(w$p_single_wcb_gc[!is_sp] < .05),
+    Consistent_spiked_gc = mean(q_gc[is_sp] < .05 & w$p_het_wcb_gc[is_sp] >= .05),
+    fe_lambda = attr(w, "wcb")$fe_lambda,
+    het_lambda = attr(w, "wcb")$het_lambda,
+    stringsAsFactors = FALSE
+  )
+}
+seeds_q1 <- BASE_SEED + seq_len(N_SEEDS_Q1) - 1L
+rep_q1 <- do.call(rbind, lapply(envs2, function(e) do.call(rbind, lapply(seeds_q1, function(s) run_q1_seed(e, s)))))
+sum_q1 <- aggregate(. ~ environment, rep_q1[, setdiff(colnames(rep_q1), "seed")], mean)
+show_tbl(sum_q1, sprintf("Multi-seed q = 1 streaming WCB-t + trimmed_gc summary (%d seeds).", N_SEEDS_Q1), digits = 3)
+
+# Causal control for q = 2 (Joint vs Max-t vs 1-df Marginal)
+run_q2_causal <- function(seed_val = BASE_SEED, n_spike = 50L, b_eff = 0.6, n_bg = 1000L) {
+  pg_base <- make_goat_id(envs2); set.seed(seed_val)
+  p_all <- ncol(pg_base$G); idx_sp <- sample.int(p_all, n_spike)
+  idx_bg <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel <- c(idx_sp, idx_bg); is_sp <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  e1 <- as.numeric(scale(pg_base$E[, "BIO1_TempMean"]))
+  Gs <- pg_base$G[, sel, drop = FALSE]
+  for (k in seq_len(n_spike)) { g0 <- as.numeric(scale(Gs[, k])); Gs[, k] <- as.numeric(scale(b_eff * e1 + sqrt(1 - b_eff^2) * g0)) }
+
+  eval_arm <- function(label, E_mat, col_idx = 1L) {
+    pg <- pg_base; pg$E <- E_mat; pg$G <- Gs; pg$bim <- pg_base$bim[sel, , drop = FALSE]
+    w <- suppressWarnings(idacco_wcb_scan(
+      pg, B = B_WCB, method = "pooled", pool_method = "design", cov_method = "cr3",
+      exact_reproj = TRUE, calibrate = "trimmed_gc", seed = seed_val, n_threads = N_THREADS, verbose = FALSE
+    ))
+    q_j_raw  <- stats::p.adjust(w$p_fe_wcb_pooled, "BH")
+    q_j_gc   <- stats::p.adjust(w$p_fe_wcb_gc, "BH")
+    q_mt_raw <- if (ncol(E_mat) == 2L) stats::p.adjust(w$p_maxt_wcb_pooled, "BH") else q_j_raw
+    q_mt_gc  <- if (ncol(E_mat) == 2L) stats::p.adjust(w$p_maxt_wcb_gc, "BH") else q_j_gc
+    q_m_raw  <- if (ncol(E_mat) == 2L) stats::p.adjust(if (col_idx == 1L) w$p_fe1_wcb_pooled else w$p_fe2_wcb_pooled, "BH") else q_j_raw
+    q_m_gc   <- if (ncol(E_mat) == 2L) stats::p.adjust(if (col_idx == 1L) w$p_fe1_wcb_gc else w$p_fe2_wcb_gc, "BH") else q_j_gc
+    data.frame(
+      arm = label, q = ncol(E_mat),
+      Joint_BH_raw = mean(q_j_raw[is_sp] < .05), Joint_BH_gc = mean(q_j_gc[is_sp] < .05),
+      MaxT_BH_raw  = mean(q_mt_raw[is_sp] < .05), MaxT_BH_gc = mean(q_mt_gc[is_sp] < .05),
+      Marg1df_BH_raw = mean(q_m_raw[is_sp] < .05), Marg1df_BH_gc = mean(q_m_gc[is_sp] < .05),
+      fe_lambda = attr(w, "wcb")$fe_lambda,
+      stringsAsFactors = FALSE
+    )
+  }
+  E_q1   <- pg_base$E[, "BIO1_TempMean", drop = FALSE]
+  E_orth <- idacco_wcb_ortho_env(pg_base$E, pg_base$clades, method = "residualize")
+  E_pc1  <- idacco_wcb_ortho_env(pg_base$E, pg_base$clades, method = "pc1")
+  set.seed(seed_val + 999L)
+  cl_u <- unique(as.character(pg_base$cluster_id))
+  e2_cl <- stats::rnorm(length(cl_u)); names(e2_cl) <- cl_u
+  e2_syn <- as.numeric(e2_cl[as.character(pg_base$cluster_id)])
+  E_syn  <- idacco_wcb_ortho_env(cbind(BIO1_TempMean = pg_base$E[, "BIO1_TempMean"], SynthIndep = e2_syn),
+                                 pg_base$clades, method = "residualize")
+  rbind(
+    eval_arm("q=1 BIO1 baseline", E_q1),
+    eval_arm("q=2 correlated (BIO1 + BIO12)", pg_base$E),
+    eval_arm("q=2 orthogonalized (BIO1 + BIO12_orth)", E_orth),
+    eval_arm("q=2 synthetic indep (BIO1 + Synth_orth)", E_syn),
+    eval_arm("q=1 composite PC1 (BIO1, BIO12)", E_pc1)
+  )
+}
+ctrl_tab <- tryCatch(run_q2_causal(), error = function(e) NULL)
+if (!is.null(ctrl_tab)) show_tbl(ctrl_tab, "Table S12: q = 2 causal control with v1.0.0 design-precision + CR3 + max-t.", digits = 3)
+```
+
+## 7C. Nuisance Parsimony & Clade-Merging Sensitivity (Tables 12 & S13)
+
+```{r sec7c_wcb_nuisance}
+N_SEEDS_NUIS <- as.integer(params$n_seeds_nuis)
+
+make_nuis_prep <- function(env_name, merge_europe = FALSE) {
+  pg <- prep_goat
+  pg$E <- prep_goat$E[, env_name, drop = FALSE]
+  pg$env_center <- prep_goat$env_center[env_name]
+  pg$env_scale  <- prep_goat$env_scale[env_name]
+  if (isTRUE(merge_europe)) {
+    cl <- as.character(pg$clades)
+    cl[cl %in% c("Europe_Med", "Europe_NorthAlpine")] <- "Europe_All"
+    pg$clades <- as.factor(cl)
+  }
+  pg
+}
+
+nuis_arms <- list(
+  list(label = "1. Design2 (3 PCs)",             n_pcs = 3L, n_kin = 0L,   n_db = 0L,   merge_eu = FALSE),
+  list(label = "2. 3 PCs + 2 Kin",               n_pcs = 3L, n_kin = 2L,   n_db = 0L,   merge_eu = FALSE),
+  list(label = "3. 3 PCs + 1 dbMEM",             n_pcs = 3L, n_kin = 0L,   n_db = 1L,   merge_eu = FALSE),
+  list(label = "4. 3 PCs + 2 Kin + 1 dbMEM",     n_pcs = 3L, n_kin = 2L,   n_db = 1L,   merge_eu = FALSE),
+  list(label = "5. MergedEU (k=18,14,9,7) + 2K", n_pcs = 3L, n_kin = 2L,   n_db = 0L,   merge_eu = TRUE),
+  list(label = "6. MergedEU + 2 Kin + 1 dbMEM",  n_pcs = 3L, n_kin = 2L,   n_db = 1L,   merge_eu = TRUE),
+  list(label = "7. Full Nuisance (all)",         n_pcs = 3L, n_kin = NULL, n_db = NULL, merge_eu = FALSE)
+)
+
+run_nuis_seed <- function(env_name, arm, seed_val, n_spike = 50L, b_eff = 0.6, n_bg = 1000L) {
+  pg0 <- make_nuis_prep(env_name, merge_europe = arm$merge_eu)
+  set.seed(seed_val)
+  p_all <- ncol(pg0$G); idx_sp <- sample.int(p_all, n_spike)
+  idx_bg <- sample(setdiff(seq_len(p_all), idx_sp), min(n_bg, p_all - n_spike))
+  sel <- c(idx_sp, idx_bg); is_sp <- c(rep(TRUE, n_spike), rep(FALSE, length(idx_bg)))
+  e <- as.numeric(scale(pg0$E[, 1L])); Gs <- pg0$G[, sel, drop = FALSE]
+  for (k in seq_len(n_spike)) { g0 <- as.numeric(scale(Gs[, k])); Gs[, k] <- as.numeric(scale(b_eff * e + sqrt(1 - b_eff^2) * g0)) }
+  pg <- pg0; pg$G <- Gs
+  if (!is.null(pg$G_raw)) pg$G_raw <- pg$G_raw[, sel, drop = FALSE]
+  pg$bim <- pg0$bim[sel, , drop = FALSE]
+
+  tryCatch({
+    w <- suppressWarnings(idacco_wcb_scan(
+      pg, n_nuisance_pcs = arm$n_pcs, n_kin_pcs = arm$n_kin, n_dbmem = arm$n_db,
+      B = B_WCB, method = "pooled", pool_method = "design", cov_method = "cr3",
+      exact_reproj = TRUE, calibrate = "trimmed_gc", seed = seed_val, n_threads = N_THREADS, verbose = FALSE
+    ))
+    q_raw <- stats::p.adjust(w$p_fe_wcb_pooled, "BH")
+    q_gc  <- stats::p.adjust(w$p_fe_wcb_gc, "BH")
+    info  <- attr(w, "wcb")
+    data.frame(
+      environment = env_name, arm = arm$label, seed = seed_val, status = "OK",
+      min_overlap = min(info$overlap_within, na.rm = TRUE),
+      fe_lambda = info$fe_lambda, het_lambda = info$het_lambda,
+      FE_bg_p05_raw = mean(w$p_fe_wcb_pooled[!is_sp] < .05),
+      FE_bg_p05_gc  = mean(w$p_fe_wcb_gc[!is_sp] < .05),
+      FE_detect_BH_raw = mean(q_raw[is_sp] < .05),
+      FE_detect_BH_gc  = mean(q_gc[is_sp] < .05),
+      FE_bg_BH_gc      = mean(q_gc[!is_sp] < .05),
+      Het_bg_gc        = mean(w$p_het_wcb_gc[!is_sp] < .05),
+      Consistent_gc    = mean(q_gc[is_sp] < .05 & w$p_het_wcb_gc[is_sp] >= .05),
+      stringsAsFactors = FALSE
+    )
+  }, error = function(err) {
+    data.frame(
+      environment = env_name, arm = arm$label, seed = seed_val,
+      status = paste("ERROR:", conditionMessage(err)),
+      min_overlap = 0, fe_lambda = NA_real_, het_lambda = NA_real_,
+      FE_bg_p05_raw = NA_real_, FE_bg_p05_gc = NA_real_,
+      FE_detect_BH_raw = NA_real_, FE_detect_BH_gc = NA_real_,
+      FE_bg_BH_gc = NA_real_, Het_bg_gc = NA_real_, Consistent_gc = NA_real_,
+      stringsAsFactors = FALSE
+    )
+  })
+}
+
+seeds_nuis <- BASE_SEED + seq_len(N_SEEDS_NUIS) - 1L
+nuis_rows <- list()
+for (e in envs2) for (a in nuis_arms) for (s in seeds_nuis) nuis_rows[[length(nuis_rows) + 1L]] <- run_nuis_seed(e, a, s)
+nuis_rep <- do.call(rbind, nuis_rows)
+ok_n <- nuis_rep[nuis_rep$status == "OK", , drop = FALSE]
+num_cols_n <- c("min_overlap", "fe_lambda", "het_lambda", "FE_bg_p05_raw", "FE_bg_p05_gc",
+                "FE_detect_BH_raw", "FE_detect_BH_gc", "FE_bg_BH_gc", "Het_bg_gc", "Consistent_gc")
+nuis_sum <- if (nrow(ok_n) > 0L) {
+  tmp <- aggregate(ok_n[, num_cols_n, drop = FALSE],
+                   by = list(environment = ok_n$environment, arm = ok_n$arm),
+                   FUN = function(x) mean(x, na.rm = TRUE))
+  tmp[order(tmp$environment, tmp$arm), ]
+} else NULL
+if (!is.null(nuis_sum)) show_tbl(nuis_sum, "Tables 12 & S13: Nuisance and clade-merging sensitivity (streaming C++17 WCB-t + trimmed_gc).", digits = 3)
+```
+
+---
+
+```{r export_outputs}
+write.csv(prio_goat,                     file.path(OUT_DIR, "real_goat_prioritized_results.csv"), row.names = FALSE)
+write.csv(res_overcond$identifiability,  file.path(OUT_DIR, "real_goat_identifiability_overcond.csv"), row.names = FALSE)
+write.csv(res_fwl$identifiability,       file.path(OUT_DIR, "real_goat_identifiability_fwl.csv"), row.names = FALSE)
+write.csv(res_dml$identifiability,       file.path(OUT_DIR, "real_goat_identifiability_dml.csv"), row.names = FALSE)
+
+real_goat_bundle <- list(
+  package_version          = as.character(utils::packageVersion("idacco")),
+  n_ind                    = nrow(fam_sub),
+  n_breeds                 = length(unique(fam_sub$FID)),
+  n_clades                 = length(unique(meta_sub$Clade)),
+  n_snp                    = ncol(G_sc_sub),
+  clade_table              = as.data.frame(table(Clade = meta_sub$Clade)),
+  identifiability_overcond = res_overcond$identifiability,
+  identifiability_fwl      = res_fwl$identifiability,
+  identifiability_dml      = res_dml$identifiability,
+  class_table_fwl          = as.data.frame(table(Class = factor(res_fwl$results$classification, levels = all_cls))),
+  class_table_dml          = as.data.frame(table(Class = factor(res_dml$results$classification, levels = all_cls))),
+  top_hits                 = head(top_hits[, top_cols, drop = FALSE], 50L),
+  global_lambda_fwl        = res_fwl$global_lambda,
+  global_lambda_dml        = res_dml$global_lambda,
+  ext_qtl_art_in           = mean(prio_goat$art_score[ext_qtl_label != "None"], na.rm = TRUE),
+  ext_qtl_art_out          = mean(prio_goat$art_score[ext_qtl_label == "None"], na.rm = TRUE),
+  spikein                  = if (exists("spike_tbl")) spike_tbl else NULL,
+  spikein_strong           = if (exists("spike_strong")) spike_strong else NULL,
+  spikein_2x2              = if (exists("spike_2x2")) spike_2x2 else NULL,
+  feasibility              = if (exists("feas")) feas else NULL
+)
+saveRDS(real_goat_bundle, file.path(OUT_DIR, "real_goat_bundle.rds"))
+write.csv(cbind(Clade = rownames(pca_dist_mat), as.data.frame(round(pca_dist_mat, 4))),
+          file.path(OUT_DIR, "goat_clade_pca_distances.csv"), row.names = FALSE)
+if (!is.null(het_tab))   write.csv(het_tab,   file.path(OUT_DIR, "real_goat_followup_het_tab.csv"),   row.names = FALSE)
+if (!is.null(q1_tab))    write.csv(q1_tab,    file.path(OUT_DIR, "real_goat_followup_q1_tab.csv"),    row.names = FALSE)
+if (!is.null(multi_tab)) write.csv(multi_tab, file.path(OUT_DIR, "real_goat_followup_multi_tab.csv"), row.names = FALSE)
+if (!is.null(wcb_tab2))  write.csv(wcb_tab2,  file.path(OUT_DIR, "wcb_goat_tab2.csv"),                row.names = FALSE)
+if (!is.null(wcb_tab1))  write.csv(wcb_tab1,  file.path(OUT_DIR, "wcb_goat_tab1.csv"),                row.names = FALSE)
+write.csv(rep_q1, file.path(OUT_DIR, "wcb_goat_q1_multiseed_reps.csv"),    row.names = FALSE)
+write.csv(sum_q1, file.path(OUT_DIR, "wcb_goat_q1_multiseed_summary.csv"), row.names = FALSE)
+if (!is.null(ctrl_tab)) write.csv(ctrl_tab, file.path(OUT_DIR, "wcb_goat_q2_causal_control.csv"), row.names = FALSE)
+write.csv(nuis_rep, file.path(OUT_DIR, "wcb_goat_nuisance_reps.csv"), row.names = FALSE)
+if (!is.null(nuis_sum)) write.csv(nuis_sum, file.path(OUT_DIR, "wcb_goat_nuisance_summary.csv"), row.names = FALSE)
+
+# Also add CR3 class table to real_goat_bundle.rds
+real_goat_bundle$class_table_fwl_cr3 <- as.data.frame(table(Class = factor(res_fwl_cr3$results$classification, levels = all_cls)))
+real_goat_bundle$pca_distances       <- pca_dist_mat
+saveRDS(real_goat_bundle, file.path(OUT_DIR, "real_goat_bundle.rds"))
+cat("Saved all consolidated goat outputs to:", normalizePath(OUT_DIR, mustWork = FALSE), "\n")
+```
+
+```{r session_info}
+sessionInfo()
+```
